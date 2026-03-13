@@ -1,0 +1,611 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>ZapViz</title>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+
+        :root {
+            --bg: #0a0a0a;
+            --surface: #131720;
+            --border: #1e2530;
+            --text: #e6edf3;
+            --muted: #6e7681;
+            --accent: #f7931a;
+            --accent-dim: rgba(247, 147, 26, 0.12);
+            --green: #3fb950;
+            --red: #f85149;
+        }
+
+        body {
+            background: var(--bg);
+            color: var(--text);
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+            height: 100vh;
+            overflow: hidden;
+        }
+
+        .dashboard {
+            display: grid;
+            grid-template-columns: 3fr 2fr;
+            grid-template-rows: 52px 1fr 56px 160px;
+            height: 100vh;
+            gap: 1px;
+            background: var(--border);
+        }
+
+        .panel { background: var(--surface); padding: 16px 20px; }
+
+        /* ─── Header ─── */
+        .header {
+            grid-column: 1 / -1;
+            display: flex; align-items: center; justify-content: space-between;
+            padding: 0 20px; background: var(--bg); border-bottom: 1px solid var(--border);
+        }
+        .logo { font-size: 18px; font-weight: 700; }
+        .logo .zap { color: var(--accent); }
+        .header-right { display: flex; align-items: center; gap: 12px; }
+        .styles { display: flex; gap: 6px; }
+        .fps-badge {
+            font-size: 11px; font-family: monospace; color: var(--green);
+            background: rgba(63,185,80,0.1); padding: 3px 8px; border-radius: 4px;
+        }
+
+        .style-btn {
+            padding: 5px 12px; border: 1px solid var(--border); border-radius: 5px;
+            background: transparent; color: var(--muted); cursor: pointer;
+            font-size: 12px; font-weight: 500; transition: all 0.15s;
+        }
+        .style-btn:hover { border-color: var(--accent); color: var(--text); }
+        .style-btn.active { background: var(--accent-dim); border-color: var(--accent); color: var(--accent); }
+
+        /* ─── Preview ─── */
+        .preview {
+            display: flex; align-items: center; justify-content: center;
+            background: #000; position: relative; overflow: hidden; padding: 0;
+        }
+
+        .preview img {
+            width: 100%; height: 100%; object-fit: contain;
+        }
+
+        .placeholder {
+            display: flex; flex-direction: column; align-items: center;
+            justify-content: center; color: var(--accent); text-align: center;
+            gap: 16px; width: 100%; height: 100%;
+        }
+        .placeholder .icon { font-size: 64px; opacity: 0.6; }
+        .placeholder .title { font-size: 28px; font-weight: 700; letter-spacing: 2px; }
+        .placeholder .sub { font-size: 14px; color: var(--muted); }
+
+        /* ─── Prompt Input ─── */
+        .prompt-bar {
+            grid-column: 1 / -1;
+            display: flex; align-items: center; gap: 8px;
+            padding: 0 16px; background: var(--surface);
+        }
+        .prompt-input {
+            flex: 1; padding: 10px 14px;
+            border: 1px solid var(--border); border-radius: 6px;
+            background: var(--bg); color: var(--text);
+            font-size: 14px; font-family: inherit; outline: none;
+        }
+        .prompt-input:focus { border-color: var(--accent); }
+        .prompt-input::placeholder { color: var(--muted); }
+        .prompt-submit {
+            padding: 10px 20px; border: none; border-radius: 6px;
+            background: var(--accent); color: #000; font-size: 14px;
+            font-weight: 600; cursor: pointer; white-space: nowrap;
+        }
+        .prompt-submit:hover { opacity: 0.85; }
+        .prompt-submit:disabled { opacity: 0.4; cursor: not-allowed; }
+
+        /* Upload button */
+        .upload-btn {
+            padding: 10px 14px; border: 1px solid var(--border); border-radius: 6px;
+            background: transparent; color: var(--muted); font-size: 14px;
+            cursor: pointer; white-space: nowrap; transition: all 0.15s;
+        }
+        .upload-btn:hover { border-color: var(--accent); color: var(--text); }
+        .upload-btn.active { border-color: var(--accent); color: var(--accent); }
+
+        /* Feedback slider */
+        .feedback-control {
+            display: flex; align-items: center; gap: 6px; margin-left: 8px;
+        }
+        .feedback-control label { font-size: 11px; color: var(--muted); white-space: nowrap; }
+        .feedback-control input[type=range] {
+            width: 60px; accent-color: var(--accent);
+        }
+        .auto-btn {
+            padding: 4px 8px; border: 1px solid var(--border); border-radius: 4px;
+            background: transparent; color: var(--muted); cursor: pointer;
+            font-size: 10px; font-weight: 600; letter-spacing: 1px;
+            text-transform: uppercase; transition: all 0.15s;
+        }
+        .auto-btn:hover { border-color: var(--accent); color: var(--text); }
+        .auto-btn.active {
+            background: var(--accent-dim); border-color: var(--accent);
+            color: var(--accent); animation: pulse-glow 2s ease-in-out infinite;
+        }
+        @keyframes pulse-glow {
+            0%, 100% { box-shadow: 0 0 0 rgba(247,147,26,0); }
+            50% { box-shadow: 0 0 8px rgba(247,147,26,0.3); }
+        }
+
+        /* ─── Now Playing ─── */
+        .now-playing { display: flex; flex-direction: column; justify-content: center; }
+        .section-label {
+            font-size: 10px; font-weight: 700; letter-spacing: 2px;
+            text-transform: uppercase; color: var(--accent); margin-bottom: 12px;
+        }
+        .prompt-text { font-size: 22px; font-weight: 600; line-height: 1.35; margin-bottom: 12px; word-break: break-word; }
+        .prompt-meta { color: var(--muted); font-size: 14px; font-family: "SF Mono", Consolas, monospace; }
+        .prompt-meta .sats { color: var(--accent); font-weight: 600; }
+        .idle-text { color: var(--muted); font-size: 16px; }
+        .timer-bar { height: 3px; background: var(--border); margin-top: 20px; border-radius: 2px; overflow: hidden; }
+        .timer-fill { height: 100%; background: var(--accent); width: 0%; transition: width 1s linear; }
+        .state-badge {
+            display: inline-block; font-size: 10px; font-weight: 600;
+            letter-spacing: 1px; text-transform: uppercase;
+            padding: 3px 8px; border-radius: 3px; margin-bottom: 12px;
+        }
+        .state-badge.generating { background: rgba(247,147,26,0.15); color: var(--accent); }
+        .state-badge.streaming { background: rgba(63,185,80,0.15); color: var(--green); }
+
+        /* ─── Queue & Stats ─── */
+        .queue-list { list-style: none; max-height: 70px; overflow-y: auto; }
+        .queue-item {
+            display: flex; justify-content: space-between; align-items: center;
+            padding: 4px 0; border-bottom: 1px solid var(--border); font-size: 13px;
+        }
+        .queue-item .num { color: var(--muted); margin-right: 8px; font-family: monospace; }
+        .queue-item .text { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+        .queue-item .sats { color: var(--accent); font-family: monospace; font-size: 12px; margin-left: 10px; }
+        .queue-empty { color: var(--muted); font-size: 13px; padding: 4px 0; }
+        .host-controls { display: flex; gap: 8px; margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--border); }
+        .host-btn {
+            padding: 5px 12px; border: 1px solid var(--border); border-radius: 5px;
+            background: transparent; color: var(--muted); cursor: pointer; font-size: 12px;
+        }
+        .host-btn:hover { border-color: var(--red); color: var(--red); }
+
+        .stat-row { display: flex; justify-content: space-between; align-items: baseline; padding: 6px 0; border-bottom: 1px solid var(--border); }
+        .stat-row:last-child { border-bottom: none; }
+        .stat-label { color: var(--muted); font-size: 13px; }
+        .stat-value { font-size: 18px; font-weight: 600; font-family: "SF Mono", Consolas, monospace; }
+        .stat-value.accent { color: var(--accent); }
+
+        .connection {
+            position: fixed; bottom: 10px; right: 14px; font-size: 10px;
+            color: var(--muted); display: flex; align-items: center; gap: 5px; z-index: 10;
+        }
+        .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--green); }
+        .connection.error .dot { background: var(--red); }
+        .connection.error { color: var(--red); }
+
+        @media (max-width: 768px) {
+            .dashboard {
+                grid-template-columns: 1fr;
+                grid-template-rows: 48px 200px 50px auto auto auto;
+                height: auto; min-height: 100vh; overflow-y: auto;
+            }
+            .preview { min-height: 200px; }
+            .panel { padding: 12px; }
+        }
+    </style>
+</head>
+<body>
+    <div class="dashboard">
+        <header class="header">
+            <div class="logo"><span class="zap">&#9889;</span> zapviz</div>
+            <div class="header-right">
+                <span class="fps-badge" id="fps-badge">-- fps</span>
+                <div class="styles" id="styles"></div>
+            </div>
+        </header>
+
+        <section class="preview panel" id="preview-section">
+            <div class="placeholder" id="placeholder">
+                <div class="icon">&#9889;</div>
+                <div class="title">ZAPVIZ</div>
+                <div class="sub">Type a prompt below to start streaming</div>
+            </div>
+            <!-- MJPEG stream from StreamDiffusion -->
+            <img id="stream-img" style="display:none" alt="Stream">
+        </section>
+
+        <section class="now-playing panel" id="now-playing">
+            <div class="section-label">NOW PLAYING</div>
+            <div id="state-badge"></div>
+            <div id="prompt-text" class="idle-text">Waiting for prompts...</div>
+            <div class="prompt-meta" id="prompt-meta"></div>
+            <div class="timer-bar" id="timer-bar" style="display:none">
+                <div class="timer-fill" id="timer-fill"></div>
+            </div>
+        </section>
+
+        <div class="prompt-bar">
+            <input type="text" class="prompt-input" id="prompt-input"
+                   placeholder="Enter a prompt... (e.g. bitcoin cathedral in neon)"
+                   maxlength="150"
+                   onkeydown="if(event.key==='Enter')submitPrompt()">
+            <button class="prompt-submit" id="prompt-submit" onclick="submitPrompt()">Generate</button>
+            <input type="file" id="image-upload" accept="image/*" style="display:none" onchange="uploadBaseImage(this)">
+            <button class="upload-btn" id="upload-btn" onclick="document.getElementById('image-upload').click()">Base img</button>
+            <div class="feedback-control">
+                <label>Drift</label>
+                <input type="range" id="feedback-slider" min="0" max="100" value="40"
+                       onchange="updateFeedback(this.value)" oninput="updateFeedback(this.value)" title="Feedback strength">
+                <button class="auto-btn" id="auto-drift-btn" onclick="toggleAutoDrift()">Auto</button>
+            </div>
+            <div class="feedback-control">
+                <label>Noise</label>
+                <input type="range" id="noise-slider" min="0" max="100" value="50"
+                       onchange="updateNoise(this.value)" title="Per-frame noise strength">
+            </div>
+        </div>
+
+        <section class="panel">
+            <div class="section-label">QUEUE (<span id="queue-count">0</span>)</div>
+            <ul class="queue-list" id="queue-list">
+                <li class="queue-empty">No prompts in queue</li>
+            </ul>
+            <div class="host-controls">
+                <button class="host-btn" onclick="hostAction('skip')">Skip</button>
+                <button class="host-btn" onclick="hostAction('clear')">Clear</button>
+            </div>
+        </section>
+
+        <section class="panel">
+            <div class="section-label">STATS</div>
+            <div class="stat-row">
+                <span class="stat-label">Total</span>
+                <span class="stat-value accent" id="stat-total">0 sats</span>
+            </div>
+            <div class="stat-row">
+                <span class="stat-label">Zaps</span>
+                <span class="stat-value" id="stat-zaps">0</span>
+            </div>
+            <div class="stat-row">
+                <span class="stat-label">Average</span>
+                <span class="stat-value" id="stat-avg">0 sats</span>
+            </div>
+        </section>
+    </div>
+
+    <div class="connection" id="connection">
+        <span class="dot"></span>
+        <span>Connecting...</span>
+    </div>
+
+    <script>
+        var API = window.location.origin;
+        var STREAM_URL = "http://localhost:7860";  // StreamDiffusion direct
+        var hostSecret = localStorage.getItem("zapviz_secret");
+        var localElapsed = 0;
+        var localDuration = 60;
+        var hasCurrentPrompt = false;
+        var streamStarted = false;
+
+        // ─── Stream Control ───
+
+        function startStream() {
+            if (streamStarted) return;
+            var img = document.getElementById("stream-img");
+            img.src = STREAM_URL + "/stream";
+            img.style.display = "";
+            document.getElementById("placeholder").style.display = "none";
+            streamStarted = true;
+            console.log("[zapviz] MJPEG stream started");
+        }
+
+        function stopStream() {
+            var img = document.getElementById("stream-img");
+            img.src = "";
+            img.style.display = "none";
+            document.getElementById("placeholder").style.display = "";
+            streamStarted = false;
+        }
+
+        // ─── Prompt Input ───
+
+        function submitPrompt() {
+            var input = document.getElementById("prompt-input");
+            var btn = document.getElementById("prompt-submit");
+            var text = input.value.trim();
+            if (!text) return;
+
+            btn.disabled = true;
+            btn.textContent = "Sending...";
+
+            // Send to ZapViz queue
+            fetch(API + "/api/prompt", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ prompt: text })
+            })
+            .then(function(res) { return res.json(); })
+            .then(function(d) {
+                console.log("[zapviz] queued:", d);
+                input.value = "";
+                btn.disabled = false;
+                btn.textContent = "Generate";
+                pollStatus();
+            })
+            .catch(function(e) {
+                console.error("[zapviz] submit error:", e);
+                btn.disabled = false;
+                btn.textContent = "Generate";
+            });
+
+            // Also send directly to stream server for immediate visual change
+            fetch(STREAM_URL + "/api/prompt", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ prompt: text })
+            })
+            .then(function() { startStream(); })
+            .catch(function(e) { console.log("[zapviz] stream prompt update:", e.message); });
+        }
+
+        // ─── Feedback Slider & Auto-Drift ───
+
+        function updateFeedback(val) {
+            var strength = val / 100;
+            fetch(STREAM_URL + "/api/feedback", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ strength: strength })
+            }).catch(function(e) {});
+        }
+
+        function updateNoise(val) {
+            var strength = val / 1000;  // slider 0-100 maps to 0.0-0.1
+            fetch(STREAM_URL + "/api/noise", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ strength: strength })
+            }).catch(function(e) {});
+        }
+
+        // Auto-drift: smooth random walk between 15-65 (base image always visible)
+        var autoDriftOn = false;
+        var autoDriftTimer = null;
+        var driftVal = 40;       // current position
+        var driftVelocity = 0;   // momentum for smooth movement
+        var DRIFT_MIN = 15;      // never below 15% — original stays dominant
+        var DRIFT_MAX = 65;      // never above 65% — never fully detached
+
+        function toggleAutoDrift() {
+            autoDriftOn = !autoDriftOn;
+            var btn = document.getElementById("auto-drift-btn");
+            btn.classList.toggle("active", autoDriftOn);
+
+            if (autoDriftOn) {
+                driftVal = parseInt(document.getElementById("feedback-slider").value);
+                driftVelocity = 0;
+                autoDriftTimer = setInterval(autoDriftStep, 150);
+            } else {
+                clearInterval(autoDriftTimer);
+                autoDriftTimer = null;
+            }
+        }
+
+        function autoDriftStep() {
+            // Random acceleration — organic, like breathing
+            var accel = (Math.random() - 0.5) * 4;
+            driftVelocity = driftVelocity * 0.85 + accel;  // damped momentum
+            driftVelocity = Math.max(-3, Math.min(3, driftVelocity));  // speed limit
+
+            driftVal += driftVelocity;
+
+            // Soft bounce off limits
+            if (driftVal < DRIFT_MIN) { driftVal = DRIFT_MIN; driftVelocity = Math.abs(driftVelocity) * 0.5; }
+            if (driftVal > DRIFT_MAX) { driftVal = DRIFT_MAX; driftVelocity = -Math.abs(driftVelocity) * 0.5; }
+
+            var rounded = Math.round(driftVal);
+            document.getElementById("feedback-slider").value = rounded;
+            updateFeedback(rounded);
+        }
+
+        // ─── Base Image Upload ───
+
+        function uploadBaseImage(input) {
+            var file = input.files[0];
+            if (!file) return;
+
+            var btn = document.getElementById("upload-btn");
+            btn.textContent = "Uploading...";
+
+            var reader = new FileReader();
+            reader.onload = function(e) {
+                var b64 = e.target.result.split(",")[1];  // strip data:image/...;base64,
+
+                fetch(STREAM_URL + "/api/image", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ image_base64: b64 })
+                })
+                .then(function(res) { return res.json(); })
+                .then(function(d) {
+                    btn.textContent = file.name.length > 12
+                        ? file.name.slice(0, 10) + "..."
+                        : file.name;
+                    btn.classList.add("active");
+                    startStream();
+                    console.log("[zapviz] Base image set:", d);
+                })
+                .catch(function(e) {
+                    btn.textContent = "Base img";
+                    btn.classList.remove("active");
+                    console.error("[zapviz] Upload error:", e);
+                });
+            };
+            reader.readAsDataURL(file);
+            input.value = "";  // allow re-uploading same file
+        }
+
+        // ─── FPS Polling ───
+
+        function pollFps() {
+            fetch(STREAM_URL + "/api/status")
+                .then(function(res) { return res.json(); })
+                .then(function(d) {
+                    document.getElementById("fps-badge").textContent = d.fps + " fps";
+                    if (d.ready && !streamStarted) startStream();
+                })
+                .catch(function(e) {
+                    document.getElementById("fps-badge").textContent = "-- fps";
+                });
+        }
+
+        // ─── ZapViz Status Polling ───
+
+        function pollStatus() {
+            fetch(API + "/api/status")
+                .then(function(res) { return res.ok ? res.json() : null; })
+                .then(function(d) {
+                    if (!d) return;
+                    renderStatus(d);
+                    setConnected(true);
+                })
+                .catch(function(e) { setConnected(false); });
+        }
+
+        function renderStatus(d) {
+            renderStyles(d.styles || [], d.style);
+
+            var badge = document.getElementById("state-badge");
+            var text = document.getElementById("prompt-text");
+            var meta = document.getElementById("prompt-meta");
+            var bar = document.getElementById("timer-bar");
+
+            if (d.current) {
+                hasCurrentPrompt = true;
+                localElapsed = d.current.elapsed;
+                localDuration = d.current.duration;
+
+                badge.className = "state-badge " + d.state;
+                badge.textContent = d.state;
+                badge.style.display = "";
+
+                text.className = "prompt-text";
+                text.textContent = '"' + d.current.text + '"';
+
+                var satsText = d.current.sats > 0 ? formatSats(d.current.sats) + " &middot; " : "";
+                meta.innerHTML = satsText + d.current.elapsed + "s / " + d.current.duration + "s";
+
+                bar.style.display = "";
+                updateTimerBar();
+
+                // Start stream if not already
+                startStream();
+            } else {
+                hasCurrentPrompt = false;
+                badge.style.display = "none";
+                text.className = "idle-text";
+                text.textContent = d.queue.length > 0 ? "Processing next..." : "Waiting for prompts...";
+                meta.textContent = "";
+                bar.style.display = "none";
+            }
+
+            document.getElementById("queue-count").textContent = d.queue.length;
+            var list = document.getElementById("queue-list");
+            if (d.queue.length === 0) {
+                list.innerHTML = '<li class="queue-empty">No prompts in queue</li>';
+            } else {
+                list.innerHTML = d.queue.map(function (p, i) {
+                    return '<li class="queue-item">' +
+                        '<span class="num">' + (i + 1) + ".</span>" +
+                        '<span class="text">"' + esc(trunc(p.text, 50)) + '"</span>' +
+                        (p.sats > 0 ? '<span class="sats">' + formatSats(p.sats) + "</span>" : "") +
+                        "</li>";
+                }).join("");
+            }
+
+            document.getElementById("stat-total").textContent = formatSats(d.stats.total_sats);
+            document.getElementById("stat-zaps").textContent = d.stats.total_zaps;
+            document.getElementById("stat-avg").textContent = formatSats(d.stats.avg_sats);
+        }
+
+        var renderedStyles = "";
+        function renderStyles(styles, active) {
+            var key = styles.join(",");
+            var el = document.getElementById("styles");
+            if (key !== renderedStyles) {
+                renderedStyles = key;
+                el.innerHTML = styles.map(function (s) {
+                    return '<button class="style-btn" data-style="' + s + '" onclick="setStyle(\'' + s + '\')">' + s + "</button>";
+                }).join("");
+            }
+            var btns = el.querySelectorAll(".style-btn");
+            for (var i = 0; i < btns.length; i++) {
+                btns[i].classList.toggle("active", btns[i].dataset.style === active);
+            }
+        }
+
+        // ─── Host Actions ───
+
+        function getSecret() {
+            if (hostSecret) return hostSecret;
+            hostSecret = prompt("Enter host secret:");
+            if (!hostSecret) return null;
+            localStorage.setItem("zapviz_secret", hostSecret);
+            return hostSecret;
+        }
+
+        function hostAction(action) {
+            var secret = getSecret();
+            if (!secret) return;
+            fetch(API + "/api/" + action, { method: "POST", headers: { "X-Auth": secret } })
+            .then(function(res) {
+                if (res.status === 403) { localStorage.removeItem("zapviz_secret"); hostSecret = null; alert("Invalid secret"); }
+                pollStatus();
+            }).catch(function(e) {});
+        }
+
+        function setStyle(style) {
+            var secret = getSecret();
+            if (!secret) return;
+            fetch(API + "/api/style", {
+                method: "POST",
+                headers: { "X-Auth": secret, "Content-Type": "application/json" },
+                body: JSON.stringify({ style: style })
+            }).then(function(res) {
+                if (res.status === 403) { localStorage.removeItem("zapviz_secret"); hostSecret = null; alert("Invalid secret"); }
+                pollStatus();
+            }).catch(function(e) {});
+        }
+
+        // ─── Helpers ───
+
+        function formatSats(n) {
+            if (n >= 100000000) return (n / 100000000).toFixed(3) + " BTC";
+            if (n >= 10000) return (n / 1000).toFixed(1) + "k sats";
+            return n.toLocaleString() + " sats";
+        }
+        function trunc(s, len) { return s.length > len ? s.slice(0, len) + "..." : s; }
+        function esc(s) { var el = document.createElement("div"); el.textContent = s; return el.innerHTML; }
+        function updateTimerBar() {
+            var pct = Math.min((localElapsed / localDuration) * 100, 100);
+            document.getElementById("timer-fill").style.width = pct + "%";
+        }
+        function setConnected(ok) {
+            var el = document.getElementById("connection");
+            el.className = ok ? "connection" : "connection error";
+            el.querySelector("span:last-child").textContent = ok ? "Connected" : "Disconnected";
+        }
+
+        setInterval(function () { if (hasCurrentPrompt) { localElapsed++; updateTimerBar(); } }, 1000);
+
+        // ─── Start ───
+        pollStatus();
+        pollFps();
+        setInterval(pollStatus, 2000);
+        setInterval(pollFps, 2000);
+    </script>
+</body>
+</html>
