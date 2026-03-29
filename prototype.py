@@ -1023,16 +1023,6 @@ pre#raw{font-size:.6rem;color:var(--d);white-space:pre-wrap;max-height:50px;over
       <div class="sr"><label>Guidance</label><input type="range" id="gs" min="50" max="200" value="120" oninput="lv()"><input class="v" id="gs-v" value="1.20" onchange="fromVal('gs',100)"></div>
       <div class="sr"><label>Delta</label><input type="range" id="dt" min="0" max="200" value="50" oninput="lv()"><input class="v" id="dt-v" value="0.50" onchange="fromVal('dt',100)"></div>
     </div>
-    <div class="c"><h2>Gallery</h2>
-      <div class="gal" id="gal"></div>
-      <div class="r" style="margin-top:4px">
-        <button class="bd" onclick="delSelected()" style="font-size:.65rem;padding:3px 8px">Delete Selected</button>
-        <label style="font-size:.65rem;color:var(--d);display:flex;align-items:center;gap:3px;margin-left:auto">
-          <input type="checkbox" id="gal-auto" onchange="toggleGalAuto()" style="accent-color:var(--o)"> Auto-rotate every
-          <input type="number" id="gal-sec" value="30" min="5" max="300" step="5" style="width:60px;background:#1a1a1a;border:1px solid #333;color:var(--o);border-radius:3px;padding:1px;font-size:.65rem;text-align:center">s
-        </label>
-      </div>
-    </div>
     <div class="c"><h2>Prompt Drift</h2>
       <div class="r">
         <label style="font-size:.7rem;color:var(--d);display:flex;align-items:center;gap:4px">
@@ -1094,6 +1084,18 @@ pre#raw{font-size:.6rem;color:var(--d);white-space:pre-wrap;max-height:50px;over
         <input type="number" id="bm-w" value="1920" style="width:50px">x<input type="number" id="bm-h" value="1080" style="width:50px">
         <button class="bs" onclick="openBeamer(gv('bm-w'),gv('bm-h'))" style="font-size:.65rem;padding:3px 8px">Open</button>
       </div>
+    </div>
+  </div>
+</div>
+<div style="padding:0 12px 12px;max-width:1400px;margin:0 auto">
+  <div class="c"><h2>Gallery</h2>
+    <div class="gal" id="gal" style="max-height:none;grid-template-columns:repeat(auto-fill,minmax(80px,1fr))"></div>
+    <div class="r" style="margin-top:6px">
+      <button class="bd" onclick="delSelected()" style="font-size:.65rem;padding:3px 8px">Delete Selected</button>
+      <label style="font-size:.65rem;color:var(--d);display:flex;align-items:center;gap:3px;margin-left:auto">
+        <input type="checkbox" id="gal-auto" onchange="toggleGalAuto()" style="accent-color:var(--o)"> Auto-rotate every
+        <input type="number" id="gal-sec" value="30" min="5" max="300" step="5" style="width:60px;background:#1a1a1a;border:1px solid #333;color:var(--o);border-radius:3px;padding:1px;font-size:.65rem;text-align:center">s
+      </label>
     </div>
   </div>
 </div>
@@ -1231,7 +1233,7 @@ let galSelected=new Set(),galActive='';
 async function loadGallery(){
   const r=await fetch('/api/gallery');const d=await r.json();
   const g=document.getElementById('gal');g.innerHTML='';galSelected.clear();
-  d.gallery.slice(-24).reverse().forEach(e=>{
+  d.gallery.slice().reverse().forEach(e=>{
     const wrap=document.createElement('div');wrap.className='gal-item';
     const i=document.createElement('img');
     i.src='/gallery/'+e.filename;i.title=e.prompt||e.filename;
@@ -1359,6 +1361,7 @@ function openBeamer(w,h){
   if(win)setTimeout(()=>{try{win.document.documentElement.requestFullscreen()}catch{}},1000);
 }
 
+let knownZaps=0;
 async function pollPayments(){
   try{const r=await fetch('/api/payments');const d=await r.json();
     document.getElementById('zap-stats').textContent=d.total_sats+' sats / '+d.total_zaps+' zaps';
@@ -1367,7 +1370,13 @@ async function pollPayments(){
       const div=document.createElement('div');div.className='pay-item';
       const ago=Math.round((Date.now()/1000-p.timestamp)/60);
       div.innerHTML='<span class="sats">'+p.sats+' sats</span><span class="memo">'+p.prompt+'</span><span class="time">'+(ago<1?'now':ago+'m ago')+'</span>';
-      feed.appendChild(div)})}catch{}}
+      feed.appendChild(div)});
+    // Notify fullscreen of new zaps via localStorage
+    if(d.total_zaps>knownZaps&&knownZaps>0){
+      const newest=d.payments[0];
+      localStorage.setItem('zapviz_lastzap',JSON.stringify({count:d.total_zaps,sats:newest.sats,memo:newest.prompt}))
+    }
+    knownZaps=d.total_zaps}catch{}}
 
 setInterval(poll,2000);poll();loadGallery();
 setInterval(pollPayments,5000);pollPayments();
@@ -1423,6 +1432,23 @@ body:hover #hud{opacity:1}
 <div id="vignette"></div>
 <div id="flash"></div>
 <canvas id="wave" width="1920" height="720"></canvas>
+<img id="logo600" src="/test_images/default.png" style="position:fixed;bottom:16px;left:16px;width:60px;height:60px;z-index:6;opacity:0.5;border-radius:50%;transition:all 1s">
+<div id="logo-takeover" style="position:fixed;top:0;left:0;width:100%;height:100%;z-index:20;display:none;background:#000;align-items:center;justify-content:center">
+  <img src="/test_images/default.png" style="width:50vh;height:50vh;animation:logoPulse 2s ease-in-out infinite">
+</div>
+<style>#logo-takeover{display:none}#logo-takeover.show{display:flex}
+@keyframes logoPulse{0%,100%{transform:scale(1);opacity:0.9}50%{transform:scale(1.05);opacity:1}}</style>
+<div id="zap-overlay" style="position:fixed;top:0;left:0;width:100%;height:100%;z-index:15;pointer-events:none;display:none;align-items:center;justify-content:center;flex-direction:column">
+  <div style="font-size:20vh;line-height:1;text-shadow:0 0 80px rgba(247,147,26,0.8),0 0 160px rgba(247,147,26,0.4)">&#9889;</div>
+  <div id="zap-text" style="font-family:'Segoe UI',sans-serif;font-size:5vh;font-weight:900;color:#f7931a;text-shadow:0 0 40px rgba(247,147,26,0.6);letter-spacing:4px;margin-top:-2vh">ZAP!</div>
+  <div id="zap-memo" style="font-family:'Segoe UI',sans-serif;font-size:2.5vh;color:rgba(255,255,255,0.8);margin-top:1vh;text-shadow:0 0 20px rgba(0,0,0,0.8)"></div>
+  <div id="zap-sats" style="font-family:monospace;font-size:3vh;color:var(--o);margin-top:0.5vh">21 sats</div>
+</div>
+<style>
+#zap-overlay.show{display:flex;animation:zapIn 0.15s ease-out}
+#zap-overlay.fade{opacity:0;transition:opacity 1.5s ease-out}
+@keyframes zapIn{0%{transform:scale(1.5);opacity:0}100%{transform:scale(1);opacity:1}}
+</style>
 <div id="qr-box" style="position:fixed;bottom:16px;right:16px;z-index:6;text-align:center;opacity:0.7;transition:opacity .3s">
   <img src="/api/qr" style="width:100px;height:100px;border-radius:8px;background:#fff;padding:4px;display:block">
   <div style="color:rgba(247,147,26,.6);font-size:.6rem;margin-top:2px;font-family:monospace">scan to zap</div>
@@ -1591,6 +1617,37 @@ document.addEventListener('keydown',e=>{
   if(e.key==='a')startAudio();
 });
 document.addEventListener('click',()=>{if(!audioOn)startAudio()},{once:true});
+
+// Zap overlay
+function showZapOverlay(sats,memo){
+  const ov=document.getElementById('zap-overlay');
+  document.getElementById('zap-memo').textContent=memo||'';
+  document.getElementById('zap-sats').textContent=sats+' sats';
+  ov.classList.remove('fade');ov.classList.add('show');
+  // White flash on background
+  flash.style.background='rgba(247,147,26,0.25)';
+  setTimeout(()=>{flash.style.background='transparent'},200);
+  // Fade out after 3s
+  setTimeout(()=>{ov.classList.add('fade')},3000);
+  setTimeout(()=>{ov.classList.remove('show','fade')},4500);
+}
+
+// Poll for new zaps (check via localStorage from control page)
+let lastZapCount=0;
+setInterval(()=>{
+  try{const d=JSON.parse(localStorage.getItem('zapviz_lastzap')||'{}');
+    if(d.count&&d.count>lastZapCount){lastZapCount=d.count;showZapOverlay(d.sats,d.memo)}}catch{}
+},2000);
+
+// 600 logo takeover: every 21 min for 1 min
+const LOGO_INTERVAL=21*60*1000,LOGO_DURATION=60*1000;
+function logoSchedule(){
+  setTimeout(()=>{
+    document.getElementById('logo-takeover').classList.add('show');
+    setTimeout(()=>{document.getElementById('logo-takeover').classList.remove('show');logoSchedule()},LOGO_DURATION);
+  },LOGO_INTERVAL);
+}
+logoSchedule();
 </script></body></html>"""
 
 
