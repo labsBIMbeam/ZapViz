@@ -583,6 +583,24 @@ async def list_models():
     return {"models": {k: v["label"] for k, v in MODEL_PRESETS.items()}}
 
 
+@app.get("/api/current_model")
+async def current_model():
+    """Get the currently running model from Docker env."""
+    code, out = await _wsl_docker(
+        f"inspect -f '{{{{range .Config.Env}}}}{{{{println .}}}}{{{{end}}}}' {DOCKER_CONTAINER}"
+    )
+    if code == 0:
+        for line in out.split("\n"):
+            if line.startswith("MODEL="):
+                model_id = line.split("=", 1)[1]
+                # Find matching preset label
+                for preset in MODEL_PRESETS.values():
+                    if preset["MODEL"] == model_id:
+                        return {"model": model_id, "label": preset["label"]}
+                return {"model": model_id, "label": model_id.split("/")[-1]}
+    return {"model": "unknown", "label": "unknown"}
+
+
 @app.post("/api/docker/switch_model")
 async def switch_model(data: dict):
     """Recreate Docker container with a different model. Takes ~2-5 min for TensorRT build."""
@@ -664,96 +682,217 @@ CONTROL_HTML = """<!DOCTYPE html>
 :root{--o:#f7931a;--bg:#0a0a0a;--card:#151515;--t:#ddd;--d:#555}
 *{margin:0;padding:0;box-sizing:border-box}
 body{background:var(--bg);color:var(--t);font-family:'Segoe UI',sans-serif}
-nav{display:flex;gap:16px;padding:10px 16px;border-bottom:1px solid #222;align-items:center}
+nav{display:flex;gap:16px;padding:8px 16px;border-bottom:1px solid #222;align-items:center}
 nav a{color:var(--o);text-decoration:none;font-weight:bold;font-size:0.9rem}
-.L{display:grid;grid-template-columns:1fr 360px;gap:12px;padding:12px;max-width:1400px}
-@media(max-width:900px){.L{grid-template-columns:1fr}}
-.c{background:var(--card);border-radius:8px;padding:12px;margin-bottom:10px}
-.c h2{color:var(--o);font-size:0.75rem;margin-bottom:8px;text-transform:uppercase;letter-spacing:1px}
-#sb{position:relative;background:#000;border-radius:8px;overflow:hidden;aspect-ratio:1}
-#sb img{width:100%;height:100%;object-fit:contain}
-.b{position:absolute;padding:3px 8px;border-radius:4px;font-size:0.8rem;font-weight:bold;z-index:2}
-#fps{top:8px;right:8px;background:rgba(0,0,0,.7);color:var(--o)}
-#st{top:8px;left:8px}
+nav .spacer{flex:1}
+nav .live{font-size:.75rem;color:var(--d);font-family:monospace}
+.L{display:grid;grid-template-columns:1fr 1fr;gap:12px;padding:12px;max-width:1800px;margin:0 auto}
+@media(max-width:1100px){.L{grid-template-columns:1fr}}
+.c{background:var(--card);border-radius:8px;padding:10px;margin-bottom:8px}
+.c h2{color:var(--o);font-size:0.65rem;margin-bottom:6px;text-transform:uppercase;letter-spacing:1px}
+.preview{position:relative;background:#000;border-radius:8px;overflow:hidden}
+.preview canvas{width:100%;display:block}
+.b{position:absolute;padding:3px 8px;border-radius:4px;font-size:0.75rem;font-weight:bold;z-index:2}
+#fps{top:6px;right:6px;background:rgba(0,0,0,.7);color:var(--o)}
+#st{top:6px;left:6px}
 .on{background:rgba(0,150,0,.8);color:#fff}.off{background:rgba(150,0,0,.8);color:#fff}
 .r{display:flex;gap:6px;flex-wrap:wrap;margin-top:6px}
-.sr{display:flex;align-items:center;gap:8px;margin-bottom:6px}
-.sr label{min-width:90px;font-size:.8rem;color:var(--d)}
-.sr input[type=range]{flex:1;accent-color:var(--o)}
-.sr .v{min-width:44px;text-align:right;font-size:.8rem;color:var(--o);font-family:monospace}
-.h{font-size:.6rem;color:#333;margin:-2px 0 4px 98px}
-input[type=text]{width:100%;padding:8px;background:#1a1a1a;border:1px solid #333;color:#fff;border-radius:6px;font-size:.9rem}
+.sr{display:flex;align-items:center;gap:8px;margin-bottom:4px}
+.sr label{min-width:70px;font-size:.75rem;color:var(--d)}
+.sr input[type=range]{flex:1;accent-color:var(--o);height:4px}
+.sr .v{min-width:40px;text-align:right;font-size:.75rem;color:var(--o);font-family:monospace}
+input[type=text]{width:100%;padding:7px 10px;background:#1a1a1a;border:1px solid #333;color:#fff;border-radius:6px;font-size:.85rem}
 input[type=text]:focus{border-color:var(--o);outline:none}
-button{padding:8px 16px;background:var(--o);color:#000;border:none;border-radius:6px;font-weight:bold;cursor:pointer;font-size:.85rem}
+button{padding:6px 14px;background:var(--o);color:#000;border:none;border-radius:6px;font-weight:bold;cursor:pointer;font-size:.8rem}
 button:hover{opacity:.85}
 .bs{background:#333;color:var(--t)}
+.ba{background:#333;color:var(--t)}.ba.on{background:var(--o);color:#000}
 .bd{background:#600;color:#fff}
 .p{max-height:calc(100vh - 50px);overflow-y:auto}
-pre#raw{font-size:.65rem;color:var(--d);white-space:pre-wrap;max-height:80px;overflow:auto}
-.gal{display:grid;grid-template-columns:repeat(auto-fill,minmax(64px,1fr));gap:4px;max-height:150px;overflow-y:auto}
+pre#raw{font-size:.6rem;color:var(--d);white-space:pre-wrap;max-height:50px;overflow:auto}
+.gal{display:grid;grid-template-columns:repeat(auto-fill,minmax(50px,1fr));gap:3px;max-height:100px;overflow-y:auto}
 .gal img{width:100%;aspect-ratio:1;object-fit:cover;border-radius:4px;cursor:pointer;border:1px solid #222}
 .gal img:hover{border-color:var(--o)}
-#zap-result{font-size:.75rem;color:var(--o);margin-top:6px;min-height:18px;font-style:italic}
+#zap-result{font-size:.7rem;color:var(--o);margin-top:4px;min-height:14px;font-style:italic}
+#cur-prompt{font-size:.6rem;color:var(--d);margin-top:3px;word-break:break-all}
+.two-col{display:grid;grid-template-columns:1fr 1fr;gap:6px}
+#waveform{width:100%;height:40px;background:#111;border-radius:4px;margin-top:4px}
+.fx-row{display:flex;gap:4px;flex-wrap:wrap;margin-top:4px}
+.fx-row button{padding:4px 10px;font-size:.7rem}
 </style></head><body>
-<nav><a href="/">Control</a><a href="/fullscreen" target="_blank">Fullscreen</a></nav>
+<nav>
+  <a href="/">ZapViz</a>
+  <a href="/fullscreen" target="_blank">Fullscreen</a>
+  <div class="spacer"></div>
+  <span class="live" id="nav-model" style="color:var(--o)">--</span>
+  <span class="live" id="nav-fps">-- FPS</span>
+  <span class="live" id="nav-docker">--</span>
+</nav>
 <div class="L">
-  <div><div id="sb">
-    <img id="si" src="">
-    <div class="b" id="fps">-- FPS</div>
-    <div class="b off" id="st">OFFLINE</div>
-  </div></div>
+  <!-- LEFT: AI Generation + Controls -->
   <div class="p">
+    <div class="c" style="padding:0;overflow:hidden;position:relative">
+      <img id="raw" src="" style="width:100%;display:block">
+      <div class="b" style="top:6px;left:6px;background:rgba(0,0,0,.7);color:var(--d);font-size:.6rem">RAW</div>
+    </div>
+    <!-- Hidden source for canvas (must stay in DOM for MJPEG updates) -->
+    <img id="si" src="" style="position:absolute;width:1px;height:1px;opacity:0;pointer-events:none">
     <div class="c"><h2>Zap Prompt</h2>
-      <input type="text" id="pr" placeholder="type anything... LLM transforms it into visuals">
-      <div class="r"><button onclick="zap()">Zap!</button><button class="bs" onclick="saveFrame()">Save Frame</button><button class="bs" onclick="showLogo()">600B Logo</button></div>
+      <input type="text" id="pr" placeholder="describe anything... AI transforms it">
+      <input type="text" id="theme" placeholder="style theme (e.g. party, cyberpunk, bitcoin)" style="margin-top:4px">
+      <div class="r"><button onclick="zap()">Zap!</button><button class="bs" onclick="saveFrame()">Save</button></div>
       <div id="zap-result"></div>
     </div>
-    <div class="c"><h2>SD Prompt Override</h2>
-      <input type="text" id="sdpr" placeholder="direct prompt to StreamDiffusion (no image gen)">
-      <div class="r"><button class="bs" onclick="sdOverride()">Set SD Prompt</button></div>
+    <div class="two-col">
+      <div class="c"><h2>SD Prompt</h2>
+        <input type="text" id="sdpr" placeholder="override SD prompt">
+        <div class="r"><button class="bs" onclick="sdOverride()">Set</button></div>
+      </div>
+      <div class="c"><h2>Negative</h2>
+        <input type="text" id="neg" value="blurry, low quality, deformed, text, letters">
+        <div class="r"><button class="bs" onclick="setNeg()">Set</button></div>
+      </div>
     </div>
-    <div class="c"><h2>Negative Prompt</h2>
-      <input type="text" id="neg" value="blurry, low quality, deformed, artifacts, noise, text, letters, words">
-      <div class="r"><button class="bs" onclick="setNeg()">Apply</button></div>
-    </div>
-    <div class="c"><h2>Parameters</h2>
+    <div class="c"><h2>StreamDiffusion</h2>
       <div class="sr"><label>Feedback</label><input type="range" id="fb" min="0" max="100" value="60" oninput="lv()"><span class="v" id="fb-v">0.60</span></div>
-      <div class="h">Low = more base image, High = self-feeding loop</div>
       <div class="sr"><label>Noise</label><input type="range" id="ns" min="0" max="100" value="15" oninput="lv()"><span class="v" id="ns-v">0.015</span></div>
-      <div class="h">Per-frame perturbation (creates movement)</div>
       <div class="sr"><label>Guidance</label><input type="range" id="gs" min="50" max="200" value="120" oninput="lv()"><span class="v" id="gs-v">1.20</span></div>
-      <div class="h">Prompt strength</div>
       <div class="sr"><label>Delta</label><input type="range" id="dt" min="0" max="200" value="50" oninput="lv()"><span class="v" id="dt-v">0.50</span></div>
-      <div class="h">Frame-to-frame evolution speed</div>
     </div>
     <div class="c"><h2>Gallery</h2>
       <div class="gal" id="gal"></div>
     </div>
-    <div class="c"><h2>StreamDiffusion Docker</h2>
+    <div class="c"><h2>Docker</h2>
       <div class="r">
         <button onclick="dockerCmd('start')">Start</button>
         <button class="bs" onclick="dockerCmd('restart')">Restart</button>
         <button class="bd" onclick="dockerCmd('stop')">Stop</button>
       </div>
-      <div id="docker-status" style="font-size:.75rem;color:var(--d);margin-top:6px">checking...</div>
-      <h2 style="margin-top:10px">Model</h2>
+      <div id="docker-status" style="font-size:.7rem;color:var(--d);margin-top:4px">--</div>
+      <h2 style="margin-top:6px">Model</h2>
       <div class="r" id="model-btns"></div>
-      <div id="model-status" style="font-size:.75rem;color:var(--d);margin-top:6px"></div>
+      <div id="model-status" style="font-size:.7rem;color:var(--d);margin-top:4px"></div>
     </div>
     <div class="c"><h2>Status</h2><pre id="raw">{}</pre></div>
+  </div>
+  <!-- RIGHT: Mastered Output -->
+  <div class="p">
+    <div class="c" style="padding:0;overflow:hidden;position:relative">
+      <canvas id="cv" width="512" height="512" style="width:100%;display:block;cursor:pointer" onclick="window.open('/fullscreen','_blank')"></canvas>
+      <div class="b" id="fps">-- FPS</div>
+      <div class="b off" id="st">OFFLINE</div>
+      <div style="text-align:center;font-size:.6rem;color:var(--d);padding:4px">Click for fullscreen</div>
+    </div>
+    <div id="cur-prompt"></div>
+    <div class="c"><h2>Post-FX (Audio Reactive)</h2>
+      <div class="r"><button class="ba" id="audio-btn" onclick="toggleAudio()">Enable Audio</button></div>
+      <canvas id="waveform" width="340" height="40"></canvas>
+      <div class="fx-row">
+        <button class="ba" onclick="togFx(this,'pulse')">Bass Pulse</button>
+        <button class="ba" onclick="togFx(this,'flash')">Beat Flash</button>
+        <button class="ba" onclick="togFx(this,'hue')">Color Shift</button>
+        <button class="ba" onclick="togFx(this,'shake')">Shake</button>
+        <button class="ba" onclick="togFx(this,'bloom')">Bloom</button>
+        <button class="ba" onclick="togFx(this,'wave')">Waveform</button>
+      </div>
+      <div class="sr" style="margin-top:6px"><label>FX Mix</label><input type="range" id="fxmix" min="0" max="100" value="60"><span class="v" id="fxmix-v">60%</span></div>
+    </div>
   </div>
 </div>
 <script>
 const DS='http://localhost:7860';
 let _t=null;
+const cv=document.getElementById('cv'),ctx=cv.getContext('2d');
+const si=document.getElementById('si'); // raw MJPEG on left
+const wfCv=document.getElementById('waveform'),wfCtx=wfCv.getContext('2d');
+
+// ─── Audio ───
+let audioCtx=null,analyser=null,audioOn=false,audioStream=null;
+let freqData=null,timeData=null;
+let bass=0,mid=0,treble=0,beat=false,lastBass=0;
+
+function toggleAudio(){
+  const btn=document.getElementById('audio-btn');
+  if(audioOn){audioOn=false;btn.classList.remove('on');btn.textContent='Enable Audio';
+    if(audioStream)audioStream.getTracks().forEach(t=>t.stop());
+    if(audioCtx)audioCtx.close();audioCtx=null;analyser=null;return}
+  navigator.mediaDevices.getUserMedia({audio:true}).then(stream=>{
+    audioStream=stream;audioCtx=new AudioContext();analyser=audioCtx.createAnalyser();
+    analyser.fftSize=512;analyser.smoothingTimeConstant=0.85;
+    audioCtx.createMediaStreamSource(stream).connect(analyser);
+    freqData=new Uint8Array(analyser.frequencyBinCount);
+    timeData=new Uint8Array(analyser.fftSize);
+    audioOn=true;btn.classList.add('on');btn.textContent='Audio ON';
+  }).catch(()=>{})
+}
+
+function updateAudio(){
+  if(!audioOn||!analyser)return;
+  analyser.getByteFrequencyData(freqData);
+  analyser.getByteTimeDomainData(timeData);
+  const avg=(a,s,e)=>{let v=0;for(let i=s;i<e;i++)v+=a[i];return v/((e-s)*255)};
+  bass=avg(freqData,0,8);mid=avg(freqData,8,40);treble=avg(freqData,40,80);
+  beat=bass>0.5&&bass-lastBass>0.1;lastBass=bass;
+  // Draw waveform
+  wfCtx.fillStyle='#111';wfCtx.fillRect(0,0,340,40);
+  wfCtx.strokeStyle='rgba(247,147,26,0.6)';wfCtx.lineWidth=1;wfCtx.beginPath();
+  for(let i=0;i<timeData.length;i++){const x=i/timeData.length*340,y=(timeData[i]/255)*40;
+    i===0?wfCtx.moveTo(x,y):wfCtx.lineTo(x,y)}
+  wfCtx.stroke();
+  // Bass bar
+  wfCtx.fillStyle=beat?'#f7931a':'rgba(247,147,26,0.3)';
+  wfCtx.fillRect(0,38,bass*340,2);
+}
+
+// ─── Post-FX ───
+const fx={pulse:false,flash:false,hue:false,shake:false,bloom:false,wave:false};
+function togFx(btn,name){fx[name]=!fx[name];btn.classList.toggle('on')}
+
+function drawFrame(){
+  updateAudio();
+  const mix=document.getElementById('fxmix').value/100;
+  document.getElementById('fxmix-v').textContent=Math.round(mix*100)+'%';
+  if(!si.complete||si.naturalWidth===0){requestAnimationFrame(drawFrame);return}
+  // Base: draw MJPEG frame from dedicated canvas source
+  let dx=0,dy=0;
+  // Shake
+  if(fx.shake&&audioOn&&bass>0.4){dx=Math.round((Math.random()-0.5)*bass*8*mix);dy=Math.round((Math.random()-0.5)*bass*6*mix)}
+  // Pulse (zoom)
+  const sc=fx.pulse&&audioOn?1+bass*0.08*mix:1;
+  const w=512*sc,h=512*sc;
+  ctx.clearRect(0,0,512,512);
+  ctx.drawImage(si,(512-w)/2+dx,(512-h)/2+dy,w,h);
+  // Bloom
+  if(fx.bloom&&audioOn&&treble>0.2){
+    ctx.globalCompositeOperation='lighter';ctx.globalAlpha=treble*0.15*mix;
+    ctx.filter='blur(6px)';ctx.drawImage(cv,0,0);
+    ctx.filter='none';ctx.globalAlpha=1;ctx.globalCompositeOperation='source-over'}
+  // Color shift
+  if(fx.hue&&audioOn){
+    const hue=mid*360*mix;ctx.filter='hue-rotate('+hue+'deg)';ctx.drawImage(cv,0,0);ctx.filter='none'}
+  // Beat flash
+  if(fx.flash&&audioOn&&beat){
+    ctx.fillStyle='rgba(247,147,26,'+0.15*mix+')';ctx.fillRect(0,0,512,512)}
+  // Waveform overlay
+  if(fx.wave&&audioOn&&timeData){
+    ctx.strokeStyle='rgba(247,147,26,'+0.4*mix+')';ctx.lineWidth=2;ctx.beginPath();
+    for(let i=0;i<timeData.length;i++){const x=i/timeData.length*512,y=350+(timeData[i]-128)/128*60;
+      i===0?ctx.moveTo(x,y):ctx.lineTo(x,y)}
+    ctx.stroke()}
+  requestAnimationFrame(drawFrame);
+}
+
+// Start render loop
+drawFrame();
 
 // ─── Controls ───
 function gv(id){return document.getElementById(id).value}
 
 async function zap(){
-  const p=gv('pr');if(!p)return;
+  const p=gv('pr'),theme=gv('theme');if(!p)return;
+  const fullPrompt=theme?p+', '+theme+' style':p;
   document.getElementById('zap-result').textContent='transforming...';
-  const r=await fetch('/api/zap',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({prompt:p})});
+  const r=await fetch('/api/zap',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({prompt:fullPrompt})});
   const d=await r.json();
   document.getElementById('zap-result').textContent=(d.seed==='api'?'[FLUX] ':'')+( d.prompt||d.reason||'error');
   document.getElementById('pr').value='';
@@ -774,44 +913,68 @@ function lv(){
 async function setNeg(){
   const n=gv('neg');
   await fetch(DS+'/api/negative',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({prompt:n})});
-  document.getElementById('zap-result').textContent='Negative: '+n;
+  document.getElementById('zap-result').textContent='Negative set';
 }
 
 async function sdOverride(){
   const p=gv('sdpr');if(!p)return;
   await fetch(DS+'/api/prompt',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({prompt:p})});
-  document.getElementById('zap-result').textContent='SD prompt: '+p;
+  document.getElementById('zap-result').textContent='SD: '+p;
 }
 
 async function saveFrame(){await fetch('/api/save_frame',{method:'POST'});loadGallery()}
-async function showLogo(){await fetch('/api/logo',{method:'POST'})}
 
 async function loadGallery(){
   const r=await fetch('/api/gallery');const d=await r.json();
   const g=document.getElementById('gal');g.innerHTML='';
-  d.gallery.slice(-20).reverse().forEach(e=>{
+  d.gallery.slice(-24).reverse().forEach(e=>{
     const i=document.createElement('img');
-    i.src='/gallery/'+e.filename;i.title=e.prompt;
+    i.src='/gallery/'+e.filename;i.title=e.prompt||e.filename;
     i.onclick=async()=>{
       await fetch('/api/replay',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({filename:e.filename})});
-      document.getElementById('zap-result').textContent='Replaying: '+e.prompt;
+      document.getElementById('zap-result').textContent='Replay: '+(e.prompt||e.filename);
     };g.appendChild(i)})
 }
 
 async function poll(){try{
   const r=await fetch('/api/stream_status');const d=await r.json();
   const s=document.getElementById('st');
-  if(d.ready){s.textContent='LIVE';s.className='b on';document.getElementById('fps').textContent=(d.fps||0)+' FPS';
-    const img=document.getElementById('si');if(!img.src.includes('/stream')){img.src=DS+'/stream';
-      img.onerror=()=>{setTimeout(()=>{img.src='';setTimeout(()=>{img.src=DS+'/stream'},1000)},2000)}}}
-  else{s.textContent='OFFLINE';s.className='b off';document.getElementById('fps').textContent='-- FPS'}
+  if(d.ready){
+    s.textContent='LIVE';s.className='b on';
+    const fpsText=(d.fps||0)+' FPS';
+    document.getElementById('fps').textContent=fpsText;
+    document.getElementById('nav-fps').textContent=fpsText;
+    // Raw stream on left
+    const raw=document.getElementById('raw');
+    if(!raw.src.includes('/stream')){raw.src=DS+'/stream';
+      raw.onerror=()=>{setTimeout(()=>{raw.src='';setTimeout(()=>{raw.src=DS+'/stream'},1000)},2000)}}
+    // Canvas source (separate MJPEG connection)
+    if(!si.src.includes('/stream')){si.src=DS+'/stream';
+      si.onerror=()=>{setTimeout(()=>{si.src='';setTimeout(()=>{si.src=DS+'/stream'},1000)},2000)}}
+    // Live slider sync
+    document.getElementById('fb').value=Math.round((d.feedback||0.6)*100);
+    document.getElementById('ns').value=Math.round((d.noise||0.015)*1000);
+    document.getElementById('gs').value=Math.round((d.guidance_scale||1.2)*100);
+    document.getElementById('dt').value=Math.round((d.delta||0.5)*100);
+    document.getElementById('fb-v').textContent=(d.feedback||0.6).toFixed(2);
+    document.getElementById('ns-v').textContent=(d.noise||0.015).toFixed(3);
+    document.getElementById('gs-v').textContent=(d.guidance_scale||1.2).toFixed(2);
+    document.getElementById('dt-v').textContent=(d.delta||0.5).toFixed(2);
+    document.getElementById('cur-prompt').textContent=d.prompt||'';
+  } else {
+    s.textContent='OFFLINE';s.className='b off';
+    document.getElementById('fps').textContent='-- FPS';
+    document.getElementById('nav-fps').textContent='OFFLINE';
+  }
   document.getElementById('raw').textContent=JSON.stringify(d,null,2)
 }catch{document.getElementById('st').textContent='OFFLINE';document.getElementById('st').className='b off'}}
 
 document.getElementById('pr').addEventListener('keydown',e=>{if(e.key==='Enter')zap()});
+document.getElementById('theme').addEventListener('keydown',e=>{if(e.key==='Enter')zap()});
 document.getElementById('sdpr').addEventListener('keydown',e=>{if(e.key==='Enter')sdOverride()});
 document.getElementById('neg').addEventListener('keydown',e=>{if(e.key==='Enter')setNeg()});
-// ─── Docker control ───
+
+// ─── Docker ───
 async function dockerCmd(action){
   const el=document.getElementById('docker-status');el.textContent=action+'ing...';
   try{const r=await fetch('/api/docker/'+action,{method:'POST'});const d=await r.json();
@@ -821,10 +984,14 @@ async function dockerCmd(action){
 async function pollDocker(){
   try{const r=await fetch('/api/docker/status');const d=await r.json();
     const el=document.getElementById('docker-status');
-    const s=d.status;el.textContent='Container: '+s;
-    el.style.color=s==='running'?'#0a0':'#a00'}catch{}}
+    const s=d.status;el.textContent=s;
+    el.style.color=s==='running'?'#0a0':'#a00';
+    document.getElementById('nav-docker').textContent=s==='running'?'Docker OK':'Docker OFF';
+    document.getElementById('nav-docker').style.color=s==='running'?'#0a0':'#a00'}catch{}}
+async function pollModel(){
+  try{const r=await fetch('/api/current_model');const d=await r.json();
+    document.getElementById('nav-model').textContent=d.label||'--'}catch{}}
 
-// ─── Model switching ───
 async function loadModels(){
   try{const r=await fetch('/api/models');const d=await r.json();
     const c=document.getElementById('model-btns');c.innerHTML='';
@@ -834,29 +1001,16 @@ async function loadModels(){
 
 async function switchModel(name){
   const el=document.getElementById('model-status');
-  el.textContent='Switching model... (TensorRT rebuild ~2-5 min)';el.style.color='var(--o)';
+  el.textContent='Switching... (TensorRT ~2-5 min)';el.style.color='var(--o)';
   try{const r=await fetch('/api/docker/switch_model',{method:'POST',headers:{'Content-Type':'application/json'},
     body:JSON.stringify({model:name})});const d=await r.json();
-    el.textContent=d.status==='switching'?'Building: '+d.label:d.reason||d.detail||d.status}
+    el.textContent=d.status==='switching'?'Building: '+d.label:d.reason||d.detail||d.status;
+    if(d.label)document.getElementById('nav-model').textContent=d.label+' (building...)'}
   catch(e){el.textContent='error: '+e.message}
 }
 
-// Sync sliders from server on load (don't push defaults)
-async function syncSliders(){
-  try{const r=await fetch('/api/stream_status');const d=await r.json();
-    if(d.ready){
-      document.getElementById('fb').value=Math.round((d.feedback||0.6)*100);
-      document.getElementById('ns').value=Math.round((d.noise||0.015)*1000);
-      document.getElementById('gs').value=Math.round((d.guidance_scale||1.2)*100);
-      document.getElementById('dt').value=Math.round((d.delta||0.5)*100);
-      document.getElementById('fb-v').textContent=(d.feedback||0.6).toFixed(2);
-      document.getElementById('ns-v').textContent=(d.noise||0.015).toFixed(3);
-      document.getElementById('gs-v').textContent=(d.guidance_scale||1.2).toFixed(2);
-      document.getElementById('dt-v').textContent=(d.delta||0.5).toFixed(2);
-    }}catch{}}
-
-setInterval(poll,2000);poll();syncSliders();loadGallery();
-setInterval(pollDocker,5000);pollDocker();loadModels();
+setInterval(poll,2000);poll();loadGallery();
+setInterval(pollDocker,5000);pollDocker();pollModel();loadModels();
 </script></body></html>"""
 
 
@@ -867,36 +1021,102 @@ FULLSCREEN_HTML = """<!DOCTYPE html>
 <title>ZapViz</title>
 <style>
 *{margin:0;padding:0}body{background:#000;overflow:hidden;cursor:none}
-img{width:100vw;height:100vh;object-fit:contain}
+canvas{width:100vw;height:100vh;display:block}
 #hud{position:fixed;top:0;left:0;right:0;padding:10px 16px;display:flex;justify-content:space-between;
   opacity:0;transition:opacity .3s;pointer-events:none;z-index:10}
-body:hover #hud{opacity:1}
-body:hover{cursor:default}
+body:hover #hud{opacity:1}body:hover{cursor:default}
 #hud span{color:rgba(247,147,26,.5);font-family:monospace;font-size:.8rem}
 #prompt-display{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);color:rgba(247,147,26,.4);
   font-family:'Segoe UI',sans-serif;font-size:1rem;letter-spacing:1px;opacity:0;transition:opacity 1s;
   text-shadow:0 0 10px rgba(0,0,0,.8);pointer-events:none;z-index:10;text-align:center;max-width:80vw}
 #prompt-display.show{opacity:1}
 </style></head><body>
-<img id="s" src="" alt="">
+<canvas id="cv"></canvas>
+<img id="si" src="" style="display:none">
 <div id="hud"><span id="info">-- FPS</span></div>
 <div id="prompt-display"></div>
 <script>
-const DS='http://localhost:7860';
+const cv=document.getElementById('cv'),ctx=cv.getContext('2d');
+const si=document.getElementById('si');
 let currentPrompt='';
-async function p(){try{const r=await fetch('/api/stream_status');const d=await r.json();
-if(d.ready){const img=document.getElementById('s');
-if(!img.src.includes('/stream')){img.src=DS+'/stream';
-img.onerror=()=>{setTimeout(()=>{img.src='';setTimeout(()=>{img.src=DS+'/stream'},1000)},2000)}}
-document.getElementById('info').textContent=(d.fps||0)+' FPS';
-if(d.prompt&&d.prompt!==currentPrompt){currentPrompt=d.prompt;const el=document.getElementById('prompt-display');
-el.textContent=currentPrompt;el.classList.add('show');setTimeout(()=>el.classList.remove('show'),4000)}}}catch{}}
-p();setInterval(p,3000);
 
-// ─── Keyboard controls ───
+// Audio (auto-enable)
+let audioCtx=null,analyser=null,audioOn=false;
+let freqData=null,timeData=null;
+let bass=0,mid=0,treble=0,beat=false,lastBass=0;
+
+// All effects on by default in fullscreen
+const fx={pulse:true,flash:true,hue:true,shake:true,bloom:true,wave:true};
+const mix=0.6;
+
+function resize(){cv.width=window.innerWidth;cv.height=window.innerHeight}
+window.addEventListener('resize',resize);resize();
+
+function startAudio(){
+  navigator.mediaDevices.getUserMedia({audio:true}).then(stream=>{
+    audioCtx=new AudioContext();analyser=audioCtx.createAnalyser();
+    analyser.fftSize=512;analyser.smoothingTimeConstant=0.85;
+    audioCtx.createMediaStreamSource(stream).connect(analyser);
+    freqData=new Uint8Array(analyser.frequencyBinCount);
+    timeData=new Uint8Array(analyser.fftSize);
+    audioOn=true;
+  }).catch(()=>{})
+}
+
+function updateAudio(){
+  if(!audioOn||!analyser)return;
+  analyser.getByteFrequencyData(freqData);
+  analyser.getByteTimeDomainData(timeData);
+  const avg=(a,s,e)=>{let v=0;for(let i=s;i<e;i++)v+=a[i];return v/((e-s)*255)};
+  bass=avg(freqData,0,8);mid=avg(freqData,8,40);treble=avg(freqData,40,80);
+  beat=bass>0.5&&bass-lastBass>0.1;lastBass=bass;
+}
+
+function drawFrame(){
+  updateAudio();
+  const w=cv.width,h=cv.height;
+  if(!si.complete||si.naturalWidth===0){requestAnimationFrame(drawFrame);return}
+  let dx=0,dy=0;
+  if(fx.shake&&audioOn&&bass>0.4){dx=Math.round((Math.random()-0.5)*bass*12*mix);dy=Math.round((Math.random()-0.5)*bass*10*mix)}
+  const sc=fx.pulse&&audioOn?1+bass*0.06*mix:1;
+  const dw=w*sc,dh=h*sc;
+  ctx.clearRect(0,0,w,h);
+  ctx.imageSmoothingEnabled=true;ctx.imageSmoothingQuality='high';
+  ctx.drawImage(si,(w-dw)/2+dx,(h-dh)/2+dy,dw,dh);
+  if(fx.bloom&&audioOn&&treble>0.2){
+    ctx.globalCompositeOperation='lighter';ctx.globalAlpha=treble*0.12*mix;
+    ctx.filter='blur(8px)';ctx.drawImage(cv,0,0);
+    ctx.filter='none';ctx.globalAlpha=1;ctx.globalCompositeOperation='source-over'}
+  if(fx.hue&&audioOn){
+    const hue=mid*360*mix;ctx.filter='hue-rotate('+hue+'deg)';ctx.drawImage(cv,0,0);ctx.filter='none'}
+  if(fx.flash&&audioOn&&beat){
+    ctx.fillStyle='rgba(247,147,26,'+0.12*mix+')';ctx.fillRect(0,0,w,h)}
+  if(fx.wave&&audioOn&&timeData){
+    ctx.strokeStyle='rgba(247,147,26,'+0.3*mix+')';ctx.lineWidth=2;ctx.beginPath();
+    for(let i=0;i<timeData.length;i++){const x=i/timeData.length*w,y=h*0.8+(timeData[i]-128)/128*h*0.1;
+      i===0?ctx.moveTo(x,y):ctx.lineTo(x,y)}
+    ctx.stroke()}
+  requestAnimationFrame(drawFrame);
+}
+drawFrame();
+
+async function poll(){try{
+  const r=await fetch('/api/stream_status');const d=await r.json();
+  if(d.ready){
+    if(!si.src.includes('/stream')){si.src='http://localhost:7860/stream';
+      si.onerror=()=>{setTimeout(()=>{si.src='';setTimeout(()=>{si.src='http://localhost:7860/stream'},1000)},2000)}}
+    document.getElementById('info').textContent=(d.fps||0)+' FPS';
+    if(d.prompt&&d.prompt!==currentPrompt){currentPrompt=d.prompt;const el=document.getElementById('prompt-display');
+      el.textContent=currentPrompt;el.classList.add('show');setTimeout(()=>el.classList.remove('show'),4000)}
+  }}catch{}}
+poll();setInterval(poll,3000);
+
 document.addEventListener('keydown',e=>{
   if(e.key==='f')document.documentElement.requestFullscreen().catch(()=>{});
+  if(e.key==='a')startAudio();
 });
+// Auto-start audio on first click
+document.addEventListener('click',()=>{if(!audioOn)startAudio()},{once:true});
 </script></body></html>"""
 
 
