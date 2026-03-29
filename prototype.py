@@ -9,7 +9,7 @@ from pathlib import Path
 
 import httpx
 import uvicorn
-from fastapi import FastAPI, UploadFile
+from fastapi import FastAPI, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -343,7 +343,57 @@ for f in sorted(GALLERY_DIR.glob("*.jpg")):
     })
 
 
+# ─── Payments state ───
+payments: list[dict] = []  # [{sats, prompt, timestamp, payment_hash}]
+total_sats = 0
+total_zaps = 0
+
+
 # ─── API ───
+
+@app.post("/api/paid")
+async def webhook_paid(request: Request):
+    """Handle LNbits payment webhook. Memo = prompt, amount in msats."""
+    global total_sats, total_zaps
+    data = await request.json()
+    memo = data.get("memo", "").strip()
+    amount = data.get("amount", 0)
+    payment_hash = data.get("payment_hash", "")
+
+    sats = amount // 1000 if amount > 1000 else amount
+    if sats < settings.min_sats:
+        logger.warning("[lnbits] Payment too small: %d sats (min %d)", sats, settings.min_sats)
+        return {"status": "rejected", "reason": f"below minimum ({settings.min_sats} sats)"}
+
+    if not memo:
+        memo = "surprise me"
+    if len(memo) > 150:
+        memo = memo[:150]
+
+    # Record payment
+    total_sats += sats
+    total_zaps += 1
+    payments.insert(0, {
+        "sats": sats,
+        "prompt": memo,
+        "timestamp": int(time.time()),
+        "payment_hash": payment_hash[:16],
+    })
+    if len(payments) > 50:
+        payments.pop()
+
+    logger.info("[lnbits] Zap! %d sats — '%s'", sats, memo)
+
+    # Trigger the zap pipeline
+    result = await zap({"prompt": memo, "sats": sats})
+    return result
+
+
+@app.get("/api/payments")
+async def get_payments():
+    """Payment feed for UI."""
+    return {"payments": payments[:20], "total_sats": total_sats, "total_zaps": total_zaps}
+
 
 @app.post("/api/zap")
 async def zap(data: dict):
@@ -817,6 +867,10 @@ pre#raw{font-size:.6rem;color:var(--d);white-space:pre-wrap;max-height:50px;over
 #zap-result{font-size:.7rem;color:var(--o);margin-top:4px;min-height:14px;font-style:italic}
 #cur-prompt{font-size:.6rem;color:var(--d);margin-top:3px;word-break:break-all}
 .two-col{display:grid;grid-template-columns:1fr 1fr;gap:6px}
+.pay-item{display:flex;gap:8px;padding:3px 0;border-bottom:1px solid #1a1a1a}
+.pay-item .sats{color:var(--o);font-weight:bold;min-width:50px}
+.pay-item .memo{color:var(--t);flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pay-item .time{color:var(--d);font-size:.6rem}
 #waveform{width:100%;height:40px;background:#111;border-radius:4px;margin-top:4px}
 .fx-row{display:flex;gap:4px;flex-wrap:wrap;margin-top:4px}
 .fx-row button{padding:4px 10px;font-size:.7rem}
@@ -897,8 +951,11 @@ pre#raw{font-size:.6rem;color:var(--d);white-space:pre-wrap;max-height:50px;over
       <div id="model-status" style="font-size:.65rem;color:var(--d);margin-top:4px"></div>
     </div>
   </div>
-  <!-- RIGHT: Audio + Effects + Output -->
+  <!-- RIGHT: Payments + Audio + Effects + Output -->
   <div class="p">
+    <div class="c"><h2>Incoming Zaps <span id="zap-stats" style="float:right;color:var(--o);font-size:.65rem;text-transform:none;letter-spacing:0">0 sats / 0 zaps</span></h2>
+      <div id="pay-feed" style="max-height:120px;overflow-y:auto;font-size:.7rem"></div>
+    </div>
     <div class="c"><h2>Audio + Effects</h2>
       <div class="r"><button class="ba" id="audio-btn" onclick="toggleAudio()">Enable Audio</button></div>
       <canvas id="waveform" width="340" height="60"></canvas>
@@ -1194,7 +1251,18 @@ function openBeamer(w,h){
   if(win)setTimeout(()=>{try{win.document.documentElement.requestFullscreen()}catch{}},1000);
 }
 
+async function pollPayments(){
+  try{const r=await fetch('/api/payments');const d=await r.json();
+    document.getElementById('zap-stats').textContent=d.total_sats+' sats / '+d.total_zaps+' zaps';
+    const feed=document.getElementById('pay-feed');feed.innerHTML='';
+    d.payments.forEach(p=>{
+      const div=document.createElement('div');div.className='pay-item';
+      const ago=Math.round((Date.now()/1000-p.timestamp)/60);
+      div.innerHTML='<span class="sats">'+p.sats+' sats</span><span class="memo">'+p.prompt+'</span><span class="time">'+(ago<1?'now':ago+'m ago')+'</span>';
+      feed.appendChild(div)})}catch{}}
+
 setInterval(poll,2000);poll();loadGallery();
+setInterval(pollPayments,5000);pollPayments();
 setInterval(pollDocker,5000);pollDocker();
 setInterval(pollModel,10000);pollModel();loadModels();
 </script></body></html>"""
