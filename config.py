@@ -36,6 +36,14 @@ class Settings:
     groq_api_key: str = os.getenv("GROQ_API_KEY", "")
     groq_model: str = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
 
+    # Docker paths (WSL mounts)
+    docker_hf_cache: str = os.getenv(
+        "DOCKER_HF_CACHE", "/mnt/g/Tools/StreamDiffusion/hf-cache"
+    )
+    docker_stream_server: str = os.getenv(
+        "DOCKER_STREAM_SERVER", "/mnt/g/Github/ZapViz/stream_server.py"
+    )
+
     def __post_init__(self):
         """Parse comma-separated styles from env."""
         styles_env = os.getenv("STYLES", "bitcoin,arc2,neon,brutalist")

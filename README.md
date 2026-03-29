@@ -1,171 +1,152 @@
-# ZapViz ⚡🎨
+# ZapViz
 
-**Pay-to-Prompt: Lightning-powered real-time AI art installation.**
+Lightning-powered real-time AI art installation for parties.
 
-Guests at a party scan a QR code, pay a Lightning invoice with a prompt as memo, and watch their prompt come alive on a big screen — transformed in real-time at 60fps via StreamDiffusion.
+Guests scan a QR code, pay sats with a prompt, and watch their idea evolve live on a big screen at 30-60fps via StreamDiffusion.
 
-## How it works
+## How It Works
 
-```
-┌──────────────┐    scan QR     ┌──────────────┐
-│  Guest Phone  │ ────────────→ │  LNbits       │
-│  (any wallet) │ ←──────────── │  (Lightning)  │
-│               │  pay invoice  │               │
-└──────────────┘                └──────┬───────┘
-                                       │ webhook
-                                       ▼
-                                ┌──────────────┐
-                                │  ZapViz       │
-                                │  Controller   │
-                                │  (FastAPI)    │
-                                └──────┬───────┘
-                                       │
-                          ┌────────────┼────────────┐
-                          ▼            ▼            ▼
-                   ┌───────────┐ ┌──────────┐ ┌──────────┐
-                   │ Image Gen │ │ Stream   │ │ Party    │
-                   │ (DALL-E / │ │ Diffusion│ │ Display  │
-                   │  local)   │ │ (GPU)    │ │ (Browser)│
-                   └───────────┘ └──────────┘ └──────────┘
-```
-
-### Party Flow
-
-1. **Screen shows QR code** — "Zap a prompt, see it live!"
-2. **Guest scans QR** — LNURLp pay link with comment field
-3. **Guest enters prompt + pays** — e.g. 100 sats minimum
-4. **Webhook fires** — LNbits notifies ZapViz controller
-5. **Image generated** — from the prompt (DALL-E, local SD, or any backend)
-6. **StreamDiffusion transforms** — 60fps real-time variations on the party screen
-7. **30-60 seconds later** — back to QR code, next guest
-
-## Tech Stack
-
-| Component | Technology | Purpose |
-|-----------|-----------|---------|
-| Payment | LNbits + LNURLp | Lightning invoices with prompt-as-memo |
-| Controller | Python 3.12+ / FastAPI | Orchestration, webhooks, state machine |
-| Image Gen | DALL-E 3 (swappable) | Initial image from prompt |
-| Real-time | StreamDiffusion (Docker + GPU) | 60fps img2img transformation |
-| Display | Vanilla HTML/JS | Fullscreen party screen |
-| Network | Tailscale | Secure connection between services |
+1. Screen shows QR code (LNURLp) -- "Zap a prompt, see it live!"
+2. Guest scans with any Lightning wallet, types a prompt, pays (e.g. 100 sats)
+3. ZapViz polls LNbits, picks up the payment + prompt comment
+4. LLM (Ollama/Groq) transforms the raw prompt into a visual scene description
+5. Optionally generates a high-quality seed image via FLUX (fal.ai / Together.ai)
+6. Seed image + prompt are sent to StreamDiffusion (GPU Docker container)
+7. StreamDiffusion runs continuous img2img at 30-60fps, streamed as MJPEG
+8. The art evolves on the party screen with feedback loops, noise, and auto-drift
 
 ## Architecture
 
-### ZapViz Controller (FastAPI)
-
 ```
-POST /api/paid        ← LNbits webhook (payment + prompt)
-GET  /api/status      → current state (idle/generating/streaming)
-WS   /api/ws          → push updates to party display
-GET  /                → party display UI (static)
-```
-
-### Image Generation (pluggable)
-
-Generators implement a simple interface:
-
-```python
-class ImageGenerator(Protocol):
-    async def generate(self, prompt: str) -> Image.Image: ...
+Guest Phone                LNbits
+  scan QR  ──────────────>  (Lightning)
+  pay sats <──────────────
+                               │ poll every 10s
+                               v
+                         ZapViz Controller ──> Ollama / Groq
+                          (FastAPI :5001)       (prompt enhancement)
+                               │
+                    ┌──────────┼──────────┐
+                    v          v          v
+              fal.ai /    StreamDiffusion  Fullscreen
+              Together    (Docker :7860)   Browser Display
+              (seed img)   img2img MJPEG   (party screen)
 ```
 
-Available backends:
-- **DALL-E 3** — OpenAI API, best quality (~$0.04/image)
-- **Local SD** — free, needs GPU sharing with StreamDiffusion
-- Easy to add more
-
-### StreamDiffusion (Docker)
-
-- Runs as GPU-accelerated Docker container in WSL2
-- Receives generated image as img2img input
-- Transforms at 60fps using SD-Turbo + xformers
-- Streams output as MJPEG to party display
-
-## Project Structure
-
-```
-zapviz/
-├── main.py              # FastAPI controller
-├── config.py            # Settings (LNbits URL, API keys, ports)
-├── generators/
-│   ├── base.py          # Generator interface
-│   ├── dalle.py         # OpenAI DALL-E backend
-│   └── local.py         # Local SD backend (future)
-├── stream_client.py     # StreamDiffusion WebSocket client
-├── static/
-│   ├── index.html       # Party display UI
-│   ├── app.js           # WebSocket + state machine
-│   └── style.css        # Fullscreen styling
-├── pyproject.toml
-├── .env                 # API keys (gitignored)
-└── .gitignore
-```
-
-## Requirements
-
-### Hardware
-- **GPU**: NVIDIA RTX 4080+ (12GB VRAM minimum)
-- **OS**: Windows 11 with WSL2 or Linux
-
-### Software
-- Docker Engine + NVIDIA Container Toolkit
-- Python 3.12+
-- LNbits instance with LNURLp extension
-- Lightning node (or hosted wallet)
-
-### StreamDiffusion Setup
-
-StreamDiffusion runs as a Docker container with GPU passthrough:
+## Quick Start
 
 ```bash
-# Build (one-time, ~15 min)
-cd /path/to/StreamDiffusion
-sudo docker build -t streamdiffusion:latest .
-
-# Run img2img demo
-sudo docker run --rm --gpus all -p 7860:7860 \
-  -e HF_HOME=/cache \
-  -v ./hf-cache:/cache \
-  -w /streamdiffusion/demo/realtime-img2img \
-  streamdiffusion:latest \
-  bash -c "pip install 'numpy<2' markdown2 && python main.py --acceleration xformers"
-```
-
-After WSL restart, regenerate CDI:
-```bash
-sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml && sudo service docker restart
-```
-
-## Setup
-
-```bash
-# Clone
 git clone https://github.com/YOUR_USERNAME/ZapViz.git
 cd ZapViz
+uv sync                        # or: pip install -r requirements.txt
+cp .env.example .env           # fill in your keys
+```
 
-# Install dependencies
-uv sync
+Start the StreamDiffusion Docker container (requires NVIDIA GPU + WSL2 on Windows):
 
-# Configure
-cp .env.example .env
-# Edit .env with your LNbits URL, API keys, etc.
+```bash
+docker run -d --name streamdiff --gpus all -p 7860:7860 \
+  -e HF_HOME=/cache -e ACCEL=tensorrt -e MODEL=KBlueLeaf/kohaku-v2.1 \
+  -e VAE=madebyollin/taesd -e STEPS=22,32,45 \
+  -v ./hf-cache:/cache \
+  -v ./stream_server.py:/streamdiffusion/stream_server.py \
+  -w /streamdiffusion \
+  streamdiffusion:latest \
+  bash -c "pip install 'numpy<2' 'cuda-python<12.4' fastapi uvicorn -q && python stream_server.py"
+```
 
-# Run
-uv run python main.py
+Then run the controller:
+
+```bash
+uv run python prototype.py
+# Open http://localhost:5001
 ```
 
 ## Configuration
 
-```env
-# .env
-LNBITS_URL=https://your-lnbits-instance
-LNBITS_API_KEY=your-api-key
-OPENAI_API_KEY=sk-...          # for DALL-E backend
-STREAMDIFFUSION_URL=http://localhost:7860
-MIN_SATS=100                   # minimum payment
-DISPLAY_DURATION=45            # seconds per prompt
-```
+All settings live in `.env`. Key variables:
+
+| Variable | Default | Description |
+|---|---|---|
+| `PORT` | `5001` | Controller web UI port |
+| `HOST_SECRET` | `changeme` | Admin secret |
+| `STREAM_URL` | `http://localhost:7860` | StreamDiffusion container URL |
+| `LNBITS_URL` | -- | Your LNbits instance URL |
+| `LNBITS_API_KEY` | -- | LNbits invoice/read key |
+| `LNBITS_LNURLP` | -- | LNURLp string for QR code |
+| `MIN_SATS` | `100` | Minimum payment to trigger a zap |
+| `DISPLAY_DURATION` | `60` | Seconds per prompt on screen |
+| `STREAM_INTERVAL` | `0.5` | Stream polling interval (seconds) |
+| `STYLES` | `bitcoin,arc2,neon,brutalist` | Available style presets |
+| `PROMPT_BACKEND` | `ollama` | Prompt enhancement: `ollama`, `groq`, or `none` |
+| `OLLAMA_URL` | `http://localhost:11434` | Ollama API URL |
+| `OLLAMA_MODEL` | `qwen2.5:7b` | Ollama model for prompt enhancement |
+| `GROQ_API_KEY` | -- | Groq API key (free tier: 30 req/min) |
+| `GROQ_MODEL` | `llama-3.3-70b-versatile` | Groq model |
+| `SEED_BACKEND` | `none` | Seed image generation: `fal`, `together`, or `none` |
+| `FAL_API_KEY` | -- | fal.ai API key (~$0.003/image with Schnell) |
+| `FAL_MODEL` | `schnell` | fal.ai model: `schnell` or `pro` |
+| `TOGETHER_API_KEY` | -- | Together.ai API key (free tier available) |
+
+## Features
+
+- **Lightning payments** -- LNbits polling with LNURLp, prompt-as-comment
+- **LLM prompt enhancement** -- raw user input transformed into rich visual prompts (Ollama or Groq)
+- **Seed image generation** -- optional high-quality FLUX seed via fal.ai or Together.ai
+- **Real-time streaming** -- StreamDiffusion img2img at 30-60fps, served as MJPEG
+- **Feedback loop** -- output feeds back as input, art continuously evolves
+- **Per-frame noise** -- pixel shifts, brightness pulses, and random noise for organic feel
+- **Auto-drift mode** -- LLM generates new 4-word party prompts every 30s with smooth feedback oscillation
+- **Gallery** -- frames saved with EXIF metadata, replayable from the UI
+- **Docker model switching** -- swap SD 1.5 models from the dashboard (rebuilds TensorRT)
+- **Base image upload** -- upload custom seed images or select from test images
+
+## Models
+
+StreamDiffusion model presets (SD 1.5, all fit in 12GB VRAM with TensorRT):
+
+| Preset | Model | Notes |
+|---|---|---|
+| `kohaku` | KBlueLeaf/kohaku-v2.1 | Recommended default |
+| `dreamshaper` | Lykon/dreamshaper-8 | Stylized output |
+| `realistic5` | SG161222/Realistic_Vision_V5.1_noVAE | Photorealistic |
+| `realistic6` | SG161222/Realistic_Vision_V6.0_B1_noVAE | Photorealistic v6 |
+| `sdturbo` | stabilityai/sd-turbo | Fastest, no LoRA needed |
+
+## Pages
+
+- `/` -- Control dashboard (prompt input, sliders, gallery, Docker controls, payment feed)
+- `/fullscreen` -- Party display (MJPEG stream, fullscreen button, QR overlay)
+- `/beamer` -- Beamer output (same as fullscreen, intended for projector)
+
+## API
+
+Key endpoints on the controller (`localhost:5001`):
+
+| Method | Endpoint | Description |
+|---|---|---|
+| `POST` | `/api/zap` | Send a prompt (main entry point) |
+| `POST` | `/api/paid` | LNbits webhook (payment + memo) |
+| `GET` | `/api/qr` | QR code PNG for the LNURLp link |
+| `GET` | `/api/payments` | Recent payment feed + totals |
+| `POST` | `/api/feed` | Direct control: feedback, noise, guidance, delta |
+| `POST` | `/api/drift` | Enable/disable auto-drift mode |
+| `GET` | `/api/gallery` | Gallery entries with metadata |
+| `POST` | `/api/replay` | Replay a gallery image as base + prompt |
+| `GET` | `/api/stream_status` | StreamDiffusion pipeline status + FPS |
+| `GET` | `/api/models` | Available model presets |
+| `POST` | `/api/docker/switch_model` | Recreate container with a different model |
+| `GET` | `/stream` | Proxied MJPEG stream |
+| `GET` | `/frame` | Single JPEG frame |
+
+## Requirements
+
+- **GPU**: NVIDIA with 12GB+ VRAM (RTX 3060+ / RTX 4080+)
+- **Docker** + NVIDIA Container Toolkit (WSL2 on Windows)
+- **Python 3.12+**
+- **LNbits** instance with LNURLp extension
+- **Ollama** (optional, for prompt enhancement)
+- **fal.ai** or **Together.ai** account (optional, for FLUX seed images)
 
 ## License
 

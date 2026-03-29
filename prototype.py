@@ -33,7 +33,6 @@ from contextlib import asynccontextmanager
 
 
 auto_drift_enabled = False  # UI handles feedback randomize now
-last_zap_prompt = ""
 
 
 DRIFT_PLACES = [
@@ -234,8 +233,8 @@ app.mount("/gallery", StaticFiles(directory=str(GALLERY_DIR)), name="gallery")
 
 # ─── Gallery state ───
 gallery: list[dict] = []  # [{filename, prompt, raw_prompt, sats, timestamp}]
-logo_interval = 600  # seconds (10 min)
-logo_duration = 30   # seconds
+logo_interval = 1260  # seconds (21 min) — matches fullscreen JS LOGO_INTERVAL
+logo_duration = 60    # seconds — matches fullscreen JS LOGO_DURATION
 last_logo_time = time.time()
 logo_active = False
 
@@ -355,7 +354,7 @@ async def save_to_gallery(prompt: str, raw_prompt: str, sats: int = 0):
                 gallery.append(entry)
                 return entry
     except Exception:
-        pass
+        logger.debug("save_to_gallery failed", exc_info=True)
     return None
 
 
@@ -387,7 +386,7 @@ def _read_metadata(path: Path) -> dict:
         if comment and comment.startswith("{"):
             return json.loads(comment)
     except Exception:
-        pass
+        logger.debug("Failed to read metadata from %s", path, exc_info=True)
     return {}
 
 
@@ -502,9 +501,7 @@ async def zap(data: dict):
         return {"status": "error", "reason": "no prompt"}
 
     # Transform with LLM
-    global last_zap_prompt
     prompt = await transform_prompt(raw_prompt)
-    last_zap_prompt = raw_prompt
     logger.info("[zap] '%s' → '%s' (%d sats)", raw_prompt, prompt, sats)
 
     # Generate seed image via API (or fall back to black base)
@@ -706,8 +703,8 @@ async def proxy_frame():
 
 DOCKER_CONTAINER = "streamdiff"
 DOCKER_IMAGE = "streamdiffusion:latest"
-DOCKER_HF_CACHE = "/mnt/g/Tools/StreamDiffusion/hf-cache"
-DOCKER_STREAM_SERVER = "/mnt/g/Github/ZapViz/stream_server.py"
+DOCKER_HF_CACHE = settings.docker_hf_cache
+DOCKER_STREAM_SERVER = settings.docker_stream_server
 
 # SD 1.5 model presets — all fit in 12GB VRAM with TensorRT
 # Model presets — reference: github.com/cumulo-autumn/StreamDiffusion
@@ -882,8 +879,9 @@ async def switch_model(data: dict):
 @app.post("/api/upload")
 async def upload_image(file: UploadFile):
     content = await file.read()
-    (TEST_IMAGES_DIR / file.filename).write_bytes(content)
-    return {"status": "ok", "filename": file.filename}
+    safe_name = Path(file.filename).name
+    (TEST_IMAGES_DIR / safe_name).write_bytes(content)
+    return {"status": "ok", "filename": safe_name}
 
 
 @app.get("/api/images")
@@ -1369,7 +1367,10 @@ async function pollPayments(){
     d.payments.forEach(p=>{
       const div=document.createElement('div');div.className='pay-item';
       const ago=Math.round((Date.now()/1000-p.timestamp)/60);
-      div.innerHTML='<span class="sats">'+p.sats+' sats</span><span class="memo">'+p.prompt+'</span><span class="time">'+(ago<1?'now':ago+'m ago')+'</span>';
+      const s=document.createElement('span');s.className='sats';s.textContent=p.sats+' sats';
+      const m=document.createElement('span');m.className='memo';m.textContent=p.prompt;
+      const t=document.createElement('span');t.className='time';t.textContent=ago<1?'now':ago+'m ago';
+      div.appendChild(s);div.appendChild(m);div.appendChild(t);
       feed.appendChild(div)});
     // Notify fullscreen of new zaps via localStorage
     if(d.total_zaps>knownZaps&&knownZaps>0){
