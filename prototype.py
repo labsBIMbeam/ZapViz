@@ -31,22 +31,22 @@ import random
 from contextlib import asynccontextmanager
 
 
-auto_drift_enabled = True
+auto_drift_enabled = False  # UI handles feedback randomize now
 last_zap_prompt = ""
 
 
-DRIFT_MOODS = [
-    "at night", "in golden light", "underwater", "in neon colors",
-    "in a storm", "at sunset", "frozen in ice", "on fire",
-    "in space", "in the rain", "glowing", "in fog",
-    "cyberpunk", "ancient", "futuristic", "dreamy",
-    "dark and moody", "bright and colorful", "abstract", "geometric",
+DRIFT_PLACES = [
+    "rooftop", "beach", "jungle", "warehouse", "castle", "spaceship",
+    "underwater cave", "neon alley", "desert", "ice palace", "volcano",
+    "cloud city", "temple", "subway", "forest", "stadium", "cathedral",
+    "marketplace", "bridge", "garden", "skyscraper", "cave", "island",
 ]
 
-DRIFT_FALLBACK = [
-    "cosmic nebula stars", "neon city rain", "crystal cave glow",
-    "volcanic lava flow", "aurora mountain night", "zen garden water",
-    "bitcoin orange citadel", "lightning network energy", "ocean bioluminescence",
+DRIFT_VIBES = [
+    "wild party", "chill sunset", "neon rave", "dark mystery",
+    "golden hour", "electric storm", "cosmic dream", "fire dance",
+    "laser show", "midnight magic", "psychedelic trip", "bass drop",
+    "euphoria", "tropical heat", "crystal glow", "smoke machine",
 ]
 
 
@@ -65,22 +65,69 @@ async def feedback_drift_loop():
             pass
 
 
+DRIFT_SYSTEM = """Generate a 4-word party visual prompt. Rules:
+1. Exactly 4 words
+2. One word MUST be a place/location
+3. Party/festival/club vibe
+4. Output ONLY the 4 words, nothing else
+Example: "neon rooftop bass drop", "underwater rave crystal glow", "jungle temple fire dance"
+"""
+
+
 async def prompt_drift_loop():
-    """Every 60s, generate a ~4 word SD prompt variation based on the last zap."""
+    """Generate a 4-word party SD prompt via LLM on interval."""
     while True:
-        await asyncio.sleep(60)
+        await asyncio.sleep(30)
         if not auto_drift_enabled:
             continue
         try:
-            if last_zap_prompt:
-                # Riff on the zap prompt with a random mood
-                mood = random.choice(DRIFT_MOODS)
-                short = f"{last_zap_prompt} {mood}"
-            else:
-                short = random.choice(DRIFT_FALLBACK)
-            # Keep it ~4 words max
-            words = short.split()[:5]
-            short = " ".join(words)
+            # Try LLM first
+            place = random.choice(DRIFT_PLACES)
+            vibe = random.choice(DRIFT_VIBES)
+            seed_text = f"{place} {vibe}"
+            result = None
+            if settings.prompt_backend == "ollama":
+                try:
+                    async with httpx.AsyncClient(timeout=10) as client:
+                        r = await client.post(
+                            f"{settings.ollama_url}/api/generate",
+                            json={
+                                "model": settings.ollama_model,
+                                "prompt": seed_text,
+                                "system": DRIFT_SYSTEM,
+                                "stream": False,
+                                "options": {"temperature": 1.0, "num_predict": 15},
+                            },
+                        )
+                        result = r.json().get("response", "").strip().strip('"\'').split("\n")[0]
+                except Exception:
+                    pass
+            elif settings.prompt_backend == "groq" and settings.groq_api_key:
+                try:
+                    async with httpx.AsyncClient(timeout=8) as client:
+                        r = await client.post(
+                            "https://api.groq.com/openai/v1/chat/completions",
+                            headers={"Authorization": f"Bearer {settings.groq_api_key}"},
+                            json={
+                                "model": settings.groq_model,
+                                "messages": [
+                                    {"role": "system", "content": DRIFT_SYSTEM},
+                                    {"role": "user", "content": seed_text},
+                                ],
+                                "temperature": 1.0,
+                                "max_tokens": 15,
+                            },
+                        )
+                        result = r.json()["choices"][0]["message"]["content"].strip().strip('"\'')
+                except Exception:
+                    pass
+
+            # Fallback: just combine place + vibe
+            if not result or len(result.split()) > 6:
+                result = f"{place} {vibe.split()[0]} {random.choice(['glow','pulse','wave','heat'])}"
+
+            # Keep max 5 words
+            short = " ".join(result.split()[:5])
             async with httpx.AsyncClient(timeout=5) as client:
                 await client.post(f"{STREAM_URL}/api/prompt", json={"prompt": short})
             logger.info("[drift] prompt → '%s'", short)
@@ -445,6 +492,40 @@ async def get_gallery():
     return {"gallery": gallery}
 
 
+@app.post("/api/gallery/delete")
+async def gallery_delete(data: dict):
+    """Delete a gallery image."""
+    filename = data.get("filename", "")
+    if not filename or "/" in filename or "\\" in filename:
+        return {"status": "error", "reason": "invalid filename"}
+    path = GALLERY_DIR / filename
+    if path.exists():
+        path.unlink()
+        gallery[:] = [g for g in gallery if g["filename"] != filename]
+        return {"status": "ok"}
+    return {"status": "error", "reason": "not found"}
+
+
+@app.post("/api/drift")
+async def set_drift(data: dict):
+    """Enable/disable auto prompt drift. Sends first prompt immediately."""
+    global auto_drift_enabled
+    auto_drift_enabled = bool(data.get("enabled", False))
+    logger.info("[drift] %s", "enabled" if auto_drift_enabled else "disabled")
+    # Trigger first prompt immediately
+    if auto_drift_enabled:
+        place = random.choice(DRIFT_PLACES)
+        vibe = random.choice(DRIFT_VIBES)
+        short = f"{place} {vibe.split()[0]}"
+        try:
+            async with httpx.AsyncClient(timeout=5) as client:
+                await client.post(f"{STREAM_URL}/api/prompt", json={"prompt": short})
+            logger.info("[drift] first prompt → '%s'", short)
+        except Exception:
+            pass
+    return {"status": "ok", "drift": auto_drift_enabled}
+
+
 @app.get("/api/stream_status")
 async def stream_status():
     try:
@@ -673,6 +754,12 @@ async def fullscreen_page():
     return FULLSCREEN_HTML
 
 
+@app.get("/beamer", response_class=HTMLResponse)
+async def beamer_page():
+    """Fullscreen for beamer — auto-fullscreen, resolution from query params."""
+    return FULLSCREEN_HTML
+
+
 # ─── CONTROL PAGE ───
 
 CONTROL_HTML = """<!DOCTYPE html>
@@ -686,8 +773,8 @@ nav{display:flex;gap:16px;padding:8px 16px;border-bottom:1px solid #222;align-it
 nav a{color:var(--o);text-decoration:none;font-weight:bold;font-size:0.9rem}
 nav .spacer{flex:1}
 nav .live{font-size:.75rem;color:var(--d);font-family:monospace}
-.L{display:grid;grid-template-columns:1fr 1fr;gap:12px;padding:12px;max-width:1800px;margin:0 auto}
-@media(max-width:1100px){.L{grid-template-columns:1fr}}
+.L{display:grid;grid-template-columns:1fr 1fr;gap:12px;padding:12px;max-width:1400px;margin:0 auto}
+@media(max-width:900px){.L{grid-template-columns:1fr}}
 .c{background:var(--card);border-radius:8px;padding:10px;margin-bottom:8px}
 .c h2{color:var(--o);font-size:0.65rem;margin-bottom:6px;text-transform:uppercase;letter-spacing:1px}
 .preview{position:relative;background:#000;border-radius:8px;overflow:hidden}
@@ -697,10 +784,24 @@ nav .live{font-size:.75rem;color:var(--d);font-family:monospace}
 #st{top:6px;left:6px}
 .on{background:rgba(0,150,0,.8);color:#fff}.off{background:rgba(150,0,0,.8);color:#fff}
 .r{display:flex;gap:6px;flex-wrap:wrap;margin-top:6px}
-.sr{display:flex;align-items:center;gap:8px;margin-bottom:4px}
-.sr label{min-width:70px;font-size:.75rem;color:var(--d)}
+.sr{display:flex;align-items:center;gap:4px;margin-bottom:4px}
+.sr label{min-width:55px;font-size:.7rem;color:var(--d)}
 .sr input[type=range]{flex:1;accent-color:var(--o);height:4px}
-.sr .v{min-width:40px;text-align:right;font-size:.75rem;color:var(--o);font-family:monospace}
+.sr .v{width:42px;text-align:center;font-size:.7rem;color:var(--o);font-family:monospace;background:#1a1a1a;border:1px solid #333;border-radius:3px;padding:1px 2px}
+.sr .v:focus{border-color:var(--o);outline:none}
+.rng-row{display:flex;align-items:center;gap:4px;margin-bottom:4px;font-size:.65rem;color:var(--d);flex-wrap:wrap}
+.rng-row label{display:flex;align-items:center;gap:3px;min-width:50px}
+.rng-row input[type=range]{height:3px;accent-color:#666}
+.rng-row input[type=number]{width:60px;background:#1a1a1a;border:1px solid #333;color:var(--o);border-radius:3px;padding:2px 3px;font-size:.65rem;font-family:monospace;text-align:center}
+.rng-row input[type=number]:focus{border-color:var(--o);outline:none}
+.rng-row input[type=checkbox]{accent-color:var(--o);margin:0}
+.rng-row span{font-size:.6rem;color:var(--d);font-family:monospace}
+.gal-item{position:relative;display:inline-block}
+.gal-item img{width:100%;aspect-ratio:1;object-fit:cover;border-radius:4px;cursor:pointer;border:1px solid #222;display:block}
+.gal-item img:hover{border-color:var(--o)}
+.gal-item img.active{border:2px solid var(--o);box-shadow:0 0 8px rgba(247,147,26,0.5)}
+.gal-x{position:absolute;top:1px;right:1px;width:14px;height:14px;background:rgba(100,0,0,.8);color:#fff;border:none;border-radius:50%;font-size:8px;cursor:pointer;display:none;line-height:14px;text-align:center;padding:0}
+.gal-item:hover .gal-x{display:block}
 input[type=text]{width:100%;padding:7px 10px;background:#1a1a1a;border:1px solid #333;color:#fff;border-radius:6px;font-size:.85rem}
 input[type=text]:focus{border-color:var(--o);outline:none}
 button{padding:6px 14px;background:var(--o);color:#000;border:none;border-radius:6px;font-weight:bold;cursor:pointer;font-size:.8rem}
@@ -731,12 +832,7 @@ pre#raw{font-size:.6rem;color:var(--d);white-space:pre-wrap;max-height:50px;over
 <div class="L">
   <!-- LEFT: AI Generation + Controls -->
   <div class="p">
-    <div class="c" style="padding:0;overflow:hidden;position:relative">
-      <img id="raw" src="" style="width:100%;display:block">
-      <div class="b" style="top:6px;left:6px;background:rgba(0,0,0,.7);color:var(--d);font-size:.6rem">RAW</div>
-    </div>
-    <!-- Hidden source for canvas (must stay in DOM for MJPEG updates) -->
-    <img id="si" src="" style="position:absolute;width:1px;height:1px;opacity:0;pointer-events:none">
+    <img id="raw" src="" style="display:none">
     <div class="c"><h2>Zap Prompt</h2>
       <input type="text" id="pr" placeholder="describe anything... AI transforms it">
       <input type="text" id="theme" placeholder="style theme (e.g. party, cyberpunk, bitcoin)" style="margin-top:4px">
@@ -754,39 +850,59 @@ pre#raw{font-size:.6rem;color:var(--d);white-space:pre-wrap;max-height:50px;over
       </div>
     </div>
     <div class="c"><h2>StreamDiffusion</h2>
-      <div class="sr"><label>Feedback</label><input type="range" id="fb" min="0" max="100" value="60" oninput="lv()"><span class="v" id="fb-v">0.60</span></div>
-      <div class="sr"><label>Noise</label><input type="range" id="ns" min="0" max="100" value="15" oninput="lv()"><span class="v" id="ns-v">0.015</span></div>
-      <div class="sr"><label>Guidance</label><input type="range" id="gs" min="50" max="200" value="120" oninput="lv()"><span class="v" id="gs-v">1.20</span></div>
-      <div class="sr"><label>Delta</label><input type="range" id="dt" min="0" max="200" value="50" oninput="lv()"><span class="v" id="dt-v">0.50</span></div>
+      <div class="sr"><label>Feedback</label><input type="range" id="fb" min="0" max="100" value="60" oninput="lv()"><input class="v" id="fb-v" value="0.60" onchange="fromVal('fb',100)"></div>
+      <div class="rng-row">
+        <label><input type="checkbox" id="fb-rnd" onchange="toggleRnd('fb')"> Auto</label>
+        <span>Min</span><input type="range" id="fb-min" min="0" max="100" value="10" style="flex:1;accent-color:#666" oninput="document.getElementById('fb-min-v').textContent=(this.value/100).toFixed(2)"><span id="fb-min-v" style="min-width:28px">0.10</span>
+        <span>Max</span><input type="range" id="fb-max" min="0" max="100" value="70" style="flex:1;accent-color:#666" oninput="document.getElementById('fb-max-v').textContent=(this.value/100).toFixed(2)"><span id="fb-max-v" style="min-width:28px">0.70</span>
+        <input type="number" id="fb-sec" value="30" step="5" min="5" max="300" style="width:60px" title="seconds">s
+      </div>
+      <div class="sr"><label>Noise</label><input type="range" id="ns" min="0" max="100" value="15" oninput="lv()"><input class="v" id="ns-v" value="0.015" onchange="fromVal('ns',1000)"></div>
+      <div class="sr"><label>Guidance</label><input type="range" id="gs" min="50" max="200" value="120" oninput="lv()"><input class="v" id="gs-v" value="1.20" onchange="fromVal('gs',100)"></div>
+      <div class="sr"><label>Delta</label><input type="range" id="dt" min="0" max="200" value="50" oninput="lv()"><input class="v" id="dt-v" value="0.50" onchange="fromVal('dt',100)"></div>
     </div>
     <div class="c"><h2>Gallery</h2>
       <div class="gal" id="gal"></div>
+      <div class="r" style="margin-top:4px">
+        <button class="bd" onclick="delSelected()" style="font-size:.65rem;padding:3px 8px">Delete Selected</button>
+        <label style="font-size:.65rem;color:var(--d);display:flex;align-items:center;gap:3px;margin-left:auto">
+          <input type="checkbox" id="gal-auto" onchange="toggleGalAuto()" style="accent-color:var(--o)"> Auto-rotate every
+          <input type="number" id="gal-sec" value="30" min="5" max="300" step="5" style="width:60px;background:#1a1a1a;border:1px solid #333;color:var(--o);border-radius:3px;padding:1px;font-size:.65rem;text-align:center">s
+        </label>
+      </div>
     </div>
-    <div class="c"><h2>Docker</h2>
+    <div class="c"><h2>Prompt Drift</h2>
       <div class="r">
+        <label style="font-size:.7rem;color:var(--d);display:flex;align-items:center;gap:4px">
+          <input type="checkbox" id="drift-on" onchange="toggleDrift()" style="accent-color:var(--o)"> Auto-rotate SD prompt every
+          <input type="number" id="drift-sec" value="30" min="10" max="300" step="10" style="width:60px;background:#1a1a1a;border:1px solid #333;color:var(--o);border-radius:3px;padding:1px;font-size:.65rem;text-align:center">s
+        </label>
+      </div>
+    </div>
+    <div class="c"><h2>System</h2>
+      <div style="display:grid;grid-template-columns:auto 1fr;gap:2px 12px;font-size:.7rem">
+        <span style="color:var(--d)">Docker</span><span id="sys-docker" style="color:#a00">--</span>
+        <span style="color:var(--d)">Model</span><span id="sys-model" style="color:var(--o)">--</span>
+        <span style="color:var(--d)">FPS</span><span id="sys-fps" style="color:var(--o)">--</span>
+        <span style="color:var(--d)">SD Prompt</span><span id="sys-prompt" style="color:var(--t);word-break:break-all;font-size:.6rem">--</span>
+        <span style="color:var(--d)">Feedback</span><span id="sys-fb" style="color:var(--o)">--</span>
+        <span style="color:var(--d)">Noise</span><span id="sys-ns" style="color:var(--o)">--</span>
+      </div>
+      <div class="r" style="margin-top:6px">
         <button onclick="dockerCmd('start')">Start</button>
         <button class="bs" onclick="dockerCmd('restart')">Restart</button>
         <button class="bd" onclick="dockerCmd('stop')">Stop</button>
       </div>
-      <div id="docker-status" style="font-size:.7rem;color:var(--d);margin-top:4px">--</div>
-      <h2 style="margin-top:6px">Model</h2>
-      <div class="r" id="model-btns"></div>
-      <div id="model-status" style="font-size:.7rem;color:var(--d);margin-top:4px"></div>
+      <div class="r" style="margin-top:4px" id="model-btns"></div>
+      <div id="model-status" style="font-size:.65rem;color:var(--d);margin-top:4px"></div>
     </div>
-    <div class="c"><h2>Status</h2><pre id="raw">{}</pre></div>
   </div>
-  <!-- RIGHT: Mastered Output -->
+  <!-- RIGHT: Audio + Effects + Output -->
   <div class="p">
-    <div class="c" style="padding:0;overflow:hidden;position:relative">
-      <canvas id="cv" width="512" height="512" style="width:100%;display:block;cursor:pointer" onclick="window.open('/fullscreen','_blank')"></canvas>
-      <div class="b" id="fps">-- FPS</div>
-      <div class="b off" id="st">OFFLINE</div>
-      <div style="text-align:center;font-size:.6rem;color:var(--d);padding:4px">Click for fullscreen</div>
-    </div>
-    <div id="cur-prompt"></div>
-    <div class="c"><h2>Post-FX (Audio Reactive)</h2>
+    <div class="c"><h2>Audio + Effects</h2>
       <div class="r"><button class="ba" id="audio-btn" onclick="toggleAudio()">Enable Audio</button></div>
-      <canvas id="waveform" width="340" height="40"></canvas>
+      <canvas id="waveform" width="340" height="60"></canvas>
+      <canvas id="spectrum" width="340" height="40" style="margin-top:2px"></canvas>
       <div class="fx-row">
         <button class="ba" onclick="togFx(this,'pulse')">Bass Pulse</button>
         <button class="ba" onclick="togFx(this,'flash')">Beat Flash</button>
@@ -794,17 +910,34 @@ pre#raw{font-size:.6rem;color:var(--d);white-space:pre-wrap;max-height:50px;over
         <button class="ba" onclick="togFx(this,'shake')">Shake</button>
         <button class="ba" onclick="togFx(this,'bloom')">Bloom</button>
         <button class="ba" onclick="togFx(this,'wave')">Waveform</button>
+        <button class="ba" onclick="togFx(this,'vignette')">Vignette</button>
+        <button class="ba" onclick="togFx(this,'strobe')">Strobe</button>
+        <button class="ba" onclick="togFx(this,'mirror')">Mirror</button>
+        <button class="ba" onclick="togFx(this,'invert')">Invert</button>
       </div>
-      <div class="sr" style="margin-top:6px"><label>FX Mix</label><input type="range" id="fxmix" min="0" max="100" value="60"><span class="v" id="fxmix-v">60%</span></div>
+      <div class="sr" style="margin-top:6px"><label>FX Mix</label><input type="range" id="fxmix" min="0" max="100" value="60"><input class="v" id="fxmix-v" value="60%" style="width:60px" readonly></div>
+    </div>
+    <div id="cur-prompt"></div>
+    <div class="c"><h2>Beamer Output</h2>
+      <div class="r">
+        <button class="bs" onclick="openBeamer(1920,1080)">1080p</button>
+        <button class="bs" onclick="openBeamer(1280,720)">720p</button>
+        <button class="bs" onclick="openBeamer(1920,1200)">1920x1200</button>
+      </div>
+      <div class="rng-row" style="margin-top:4px">
+        <span>Custom:</span>
+        <input type="number" id="bm-w" value="1920" style="width:50px">x<input type="number" id="bm-h" value="1080" style="width:50px">
+        <button class="bs" onclick="openBeamer(gv('bm-w'),gv('bm-h'))" style="font-size:.65rem;padding:3px 8px">Open</button>
+      </div>
     </div>
   </div>
 </div>
 <script>
 const DS='http://localhost:7860';
 let _t=null;
-const cv=document.getElementById('cv'),ctx=cv.getContext('2d');
-const si=document.getElementById('si'); // raw MJPEG on left
+const si=document.getElementById('raw');
 const wfCv=document.getElementById('waveform'),wfCtx=wfCv.getContext('2d');
+const spCv=document.getElementById('spectrum'),spCtx=spCv.getContext('2d');
 
 // ─── Audio ───
 let audioCtx=null,analyser=null,audioOn=false,audioStream=null;
@@ -841,49 +974,27 @@ function updateAudio(){
   wfCtx.stroke();
   // Bass bar
   wfCtx.fillStyle=beat?'#f7931a':'rgba(247,147,26,0.3)';
-  wfCtx.fillRect(0,38,bass*340,2);
+  wfCtx.fillRect(0,58,bass*340,2);
+  // Spectrum
+  if(freqData){
+    spCtx.fillStyle='#111';spCtx.fillRect(0,0,340,40);
+    const bars=64,bw=340/bars;
+    for(let i=0;i<bars;i++){
+      const v=freqData[i]/255;const h=v*38;
+      spCtx.fillStyle=`hsl(${30+i/bars*120},80%,${30+v*40}%)`;
+      spCtx.fillRect(i*bw,40-h,bw-1,h)}
+  }
 }
 
-// ─── Post-FX ───
-const fx={pulse:false,flash:false,hue:false,shake:false,bloom:false,wave:false};
-function togFx(btn,name){fx[name]=!fx[name];btn.classList.toggle('on')}
+// ─── FX state (shared with fullscreen via localStorage) ───
+const fx={pulse:false,flash:false,hue:false,shake:false,bloom:false,wave:false,vignette:false,strobe:false,mirror:false,invert:false};
+function togFx(btn,name){fx[name]=!fx[name];btn.classList.toggle('on');saveFx()}
+function saveFx(){localStorage.setItem('zapviz_fx',JSON.stringify(fx));localStorage.setItem('zapviz_fxmix',document.getElementById('fxmix').value)}
+document.getElementById('fxmix').addEventListener('input',()=>{document.getElementById('fxmix-v').value=document.getElementById('fxmix').value+'%';saveFx()});
 
-function drawFrame(){
-  updateAudio();
-  const mix=document.getElementById('fxmix').value/100;
-  document.getElementById('fxmix-v').textContent=Math.round(mix*100)+'%';
-  if(!si.complete||si.naturalWidth===0){requestAnimationFrame(drawFrame);return}
-  // Base: draw MJPEG frame from dedicated canvas source
-  let dx=0,dy=0;
-  // Shake
-  if(fx.shake&&audioOn&&bass>0.4){dx=Math.round((Math.random()-0.5)*bass*8*mix);dy=Math.round((Math.random()-0.5)*bass*6*mix)}
-  // Pulse (zoom)
-  const sc=fx.pulse&&audioOn?1+bass*0.08*mix:1;
-  const w=512*sc,h=512*sc;
-  ctx.clearRect(0,0,512,512);
-  ctx.drawImage(si,(512-w)/2+dx,(512-h)/2+dy,w,h);
-  // Bloom
-  if(fx.bloom&&audioOn&&treble>0.2){
-    ctx.globalCompositeOperation='lighter';ctx.globalAlpha=treble*0.15*mix;
-    ctx.filter='blur(6px)';ctx.drawImage(cv,0,0);
-    ctx.filter='none';ctx.globalAlpha=1;ctx.globalCompositeOperation='source-over'}
-  // Color shift
-  if(fx.hue&&audioOn){
-    const hue=mid*360*mix;ctx.filter='hue-rotate('+hue+'deg)';ctx.drawImage(cv,0,0);ctx.filter='none'}
-  // Beat flash
-  if(fx.flash&&audioOn&&beat){
-    ctx.fillStyle='rgba(247,147,26,'+0.15*mix+')';ctx.fillRect(0,0,512,512)}
-  // Waveform overlay
-  if(fx.wave&&audioOn&&timeData){
-    ctx.strokeStyle='rgba(247,147,26,'+0.4*mix+')';ctx.lineWidth=2;ctx.beginPath();
-    for(let i=0;i<timeData.length;i++){const x=i/timeData.length*512,y=350+(timeData[i]-128)/128*60;
-      i===0?ctx.moveTo(x,y):ctx.lineTo(x,y)}
-    ctx.stroke()}
-  requestAnimationFrame(drawFrame);
-}
-
-// Start render loop
-drawFrame();
+// Audio viz loop (lightweight, no canvas frame rendering)
+function vizLoop(){updateAudio();requestAnimationFrame(vizLoop)}
+vizLoop();
 
 // ─── Controls ───
 function gv(id){return document.getElementById(id).value}
@@ -901,13 +1012,40 @@ async function zap(){
 
 function lv(){
   const fb=gv('fb')/100,ns=gv('ns')/1000,gs=gv('gs')/100,dt=gv('dt')/100;
-  document.getElementById('fb-v').textContent=fb.toFixed(2);
-  document.getElementById('ns-v').textContent=ns.toFixed(3);
-  document.getElementById('gs-v').textContent=gs.toFixed(2);
-  document.getElementById('dt-v').textContent=dt.toFixed(2);
+  document.getElementById('fb-v').value=fb.toFixed(2);
+  document.getElementById('ns-v').value=ns.toFixed(3);
+  document.getElementById('gs-v').value=gs.toFixed(2);
+  document.getElementById('dt-v').value=dt.toFixed(2);
   clearTimeout(_t);_t=setTimeout(()=>{
     fetch('/api/feed',{method:'POST',headers:{'Content-Type':'application/json'},
       body:JSON.stringify({feedback:fb,noise:ns,guidance:gs,delta:dt})}).catch(console.error)},500)
+}
+
+// Edit value field → update slider
+function fromVal(id,scale){
+  const v=parseFloat(document.getElementById(id+'-v').value)||0;
+  document.getElementById(id).value=Math.round(v*scale);lv()
+}
+
+// ─── Randomize timer ───
+let rndTimers={};
+function toggleRnd(id){
+  const on=document.getElementById(id+'-rnd').checked;
+  if(on){
+    runRnd(id);
+  } else {
+    clearTimeout(rndTimers[id]);delete rndTimers[id];
+  }
+}
+function runRnd(id){
+  if(!document.getElementById(id+'-rnd').checked)return;
+  const mn=document.getElementById(id+'-min').value/100;
+  const mx=document.getElementById(id+'-max').value/100;
+  const sec=parseInt(document.getElementById(id+'-sec').value)||30;
+  const v=mn+Math.random()*(mx-mn);
+  const scale=id==='ns'?1000:100;
+  document.getElementById(id).value=Math.round(v*scale);lv();
+  rndTimers[id]=setTimeout(()=>runRnd(id),sec*1000);
 }
 
 async function setNeg(){
@@ -924,31 +1062,41 @@ async function sdOverride(){
 
 async function saveFrame(){await fetch('/api/save_frame',{method:'POST'});loadGallery()}
 
+let galSelected=new Set(),galActive='';
 async function loadGallery(){
   const r=await fetch('/api/gallery');const d=await r.json();
-  const g=document.getElementById('gal');g.innerHTML='';
+  const g=document.getElementById('gal');g.innerHTML='';galSelected.clear();
   d.gallery.slice(-24).reverse().forEach(e=>{
+    const wrap=document.createElement('div');wrap.className='gal-item';
     const i=document.createElement('img');
     i.src='/gallery/'+e.filename;i.title=e.prompt||e.filename;
+    if(e.filename===galActive)i.classList.add('active');
     i.onclick=async()=>{
       await fetch('/api/replay',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({filename:e.filename})});
-      document.getElementById('zap-result').textContent='Replay: '+(e.prompt||e.filename);
-    };g.appendChild(i)})
+      galActive=e.filename;
+      g.querySelectorAll('img').forEach(im=>im.classList.remove('active'));
+      i.classList.add('active');
+      document.getElementById('zap-result').textContent='Replay: '+(e.prompt||e.filename)};
+    const x=document.createElement('button');x.className='gal-x';x.textContent='x';
+    x.onclick=(ev)=>{ev.stopPropagation();
+      if(galSelected.has(e.filename)){galSelected.delete(e.filename);wrap.style.opacity='1'}
+      else{galSelected.add(e.filename);wrap.style.opacity='0.4'}};
+    wrap.appendChild(i);wrap.appendChild(x);g.appendChild(wrap)})
+}
+async function delSelected(){
+  if(!galSelected.size)return;
+  for(const f of galSelected){
+    await fetch('/api/gallery/delete',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({filename:f})})}
+  loadGallery()
 }
 
 async function poll(){try{
   const r=await fetch('/api/stream_status');const d=await r.json();
-  const s=document.getElementById('st');
   if(d.ready){
-    s.textContent='LIVE';s.className='b on';
     const fpsText=(d.fps||0)+' FPS';
-    document.getElementById('fps').textContent=fpsText;
     document.getElementById('nav-fps').textContent=fpsText;
-    // Raw stream on left
-    const raw=document.getElementById('raw');
-    if(!raw.src.includes('/stream')){raw.src=DS+'/stream';
-      raw.onerror=()=>{setTimeout(()=>{raw.src='';setTimeout(()=>{raw.src=DS+'/stream'},1000)},2000)}}
-    // Canvas source (separate MJPEG connection)
+    document.getElementById('nav-fps').style.color='#0a0';
+    // Connect MJPEG
     if(!si.src.includes('/stream')){si.src=DS+'/stream';
       si.onerror=()=>{setTimeout(()=>{si.src='';setTimeout(()=>{si.src=DS+'/stream'},1000)},2000)}}
     // Live slider sync
@@ -956,41 +1104,73 @@ async function poll(){try{
     document.getElementById('ns').value=Math.round((d.noise||0.015)*1000);
     document.getElementById('gs').value=Math.round((d.guidance_scale||1.2)*100);
     document.getElementById('dt').value=Math.round((d.delta||0.5)*100);
-    document.getElementById('fb-v').textContent=(d.feedback||0.6).toFixed(2);
-    document.getElementById('ns-v').textContent=(d.noise||0.015).toFixed(3);
-    document.getElementById('gs-v').textContent=(d.guidance_scale||1.2).toFixed(2);
-    document.getElementById('dt-v').textContent=(d.delta||0.5).toFixed(2);
+    document.getElementById('fb-v').value=(d.feedback||0.6).toFixed(2);
+    document.getElementById('ns-v').value=(d.noise||0.015).toFixed(3);
+    document.getElementById('gs-v').value=(d.guidance_scale||1.2).toFixed(2);
+    document.getElementById('dt-v').value=(d.delta||0.5).toFixed(2);
     document.getElementById('cur-prompt').textContent=d.prompt||'';
+    // System panel
+    document.getElementById('sys-fps').textContent=fpsText;
+    document.getElementById('sys-prompt').textContent=d.prompt||'--';
+    document.getElementById('sys-fb').textContent=(d.feedback||0).toFixed(2);
+    document.getElementById('sys-ns').textContent=(d.noise||0).toFixed(3);
   } else {
-    s.textContent='OFFLINE';s.className='b off';
-    document.getElementById('fps').textContent='-- FPS';
     document.getElementById('nav-fps').textContent='OFFLINE';
+    document.getElementById('nav-fps').style.color='#a00';
+    document.getElementById('sys-fps').textContent='OFFLINE';
   }
-  document.getElementById('raw').textContent=JSON.stringify(d,null,2)
-}catch{document.getElementById('st').textContent='OFFLINE';document.getElementById('st').className='b off'}}
+}catch{document.getElementById('nav-fps').textContent='ERR'}}
 
 document.getElementById('pr').addEventListener('keydown',e=>{if(e.key==='Enter')zap()});
 document.getElementById('theme').addEventListener('keydown',e=>{if(e.key==='Enter')zap()});
 document.getElementById('sdpr').addEventListener('keydown',e=>{if(e.key==='Enter')sdOverride()});
 document.getElementById('neg').addEventListener('keydown',e=>{if(e.key==='Enter')setNeg()});
 
-// ─── Docker ───
+// ─── Docker + System ───
 async function dockerCmd(action){
-  const el=document.getElementById('docker-status');el.textContent=action+'ing...';
+  document.getElementById('sys-docker').textContent=action+'ing...';
   try{const r=await fetch('/api/docker/'+action,{method:'POST'});const d=await r.json();
-    el.textContent=d.status+(d.detail?' — '+d.detail:'');pollDocker()}
-  catch(e){el.textContent='error: '+e.message}
+    pollDocker()}
+  catch(e){document.getElementById('sys-docker').textContent='error'}
 }
 async function pollDocker(){
   try{const r=await fetch('/api/docker/status');const d=await r.json();
-    const el=document.getElementById('docker-status');
-    const s=d.status;el.textContent=s;
-    el.style.color=s==='running'?'#0a0':'#a00';
+    const s=d.status;
+    document.getElementById('sys-docker').textContent=s;
+    document.getElementById('sys-docker').style.color=s==='running'?'#0a0':'#a00';
     document.getElementById('nav-docker').textContent=s==='running'?'Docker OK':'Docker OFF';
     document.getElementById('nav-docker').style.color=s==='running'?'#0a0':'#a00'}catch{}}
 async function pollModel(){
   try{const r=await fetch('/api/current_model');const d=await r.json();
-    document.getElementById('nav-model').textContent=d.label||'--'}catch{}}
+    document.getElementById('nav-model').textContent=d.label||'--';
+    document.getElementById('sys-model').textContent=d.label||'--'}catch{}}
+
+// ─── Gallery Automode ───
+let galAutoTimer=null;
+function toggleGalAuto(){
+  if(document.getElementById('gal-auto').checked){
+    runGalAuto();
+  } else {clearTimeout(galAutoTimer);galAutoTimer=null}
+}
+async function runGalAuto(){
+  if(!document.getElementById('gal-auto').checked)return;
+  try{const r=await fetch('/api/gallery');const d=await r.json();
+    if(d.gallery.length){
+      const e=d.gallery[Math.floor(Math.random()*d.gallery.length)];
+      await fetch('/api/replay',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({filename:e.filename})});
+      galActive=e.filename;loadGallery();
+      document.getElementById('zap-result').textContent='Auto: '+(e.prompt||e.filename)}}catch{}
+  const sec=parseInt(document.getElementById('gal-sec').value)||30;
+  galAutoTimer=setTimeout(runGalAuto,sec*1000);
+}
+
+// ─── Prompt Drift Toggle ───
+function toggleDrift(){
+  const on=document.getElementById('drift-on').checked;
+  const sec=parseInt(document.getElementById('drift-sec').value)||60;
+  fetch('/api/drift',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({enabled:on,interval:sec})}).catch(()=>{});
+}
 
 async function loadModels(){
   try{const r=await fetch('/api/models');const d=await r.json();
@@ -1009,8 +1189,14 @@ async function switchModel(name){
   catch(e){el.textContent='error: '+e.message}
 }
 
+function openBeamer(w,h){
+  const win=window.open('/fullscreen?w='+w+'&h='+h,'ZapViz_Beamer','width='+w+',height='+h+',menubar=no,toolbar=no,location=no,status=no');
+  if(win)setTimeout(()=>{try{win.document.documentElement.requestFullscreen()}catch{}},1000);
+}
+
 setInterval(poll,2000);poll();loadGallery();
-setInterval(pollDocker,5000);pollDocker();pollModel();loadModels();
+setInterval(pollDocker,5000);pollDocker();
+setInterval(pollModel,10000);pollModel();loadModels();
 </script></body></html>"""
 
 
@@ -1018,41 +1204,83 @@ setInterval(pollDocker,5000);pollDocker();pollModel();loadModels();
 
 FULLSCREEN_HTML = """<!DOCTYPE html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>ZapViz</title>
+<title>ZapViz Fullscreen</title>
 <style>
 *{margin:0;padding:0}body{background:#000;overflow:hidden;cursor:none}
-canvas{width:100vw;height:100vh;display:block}
+body:hover{cursor:default}
+
+/* Ambilight: blurred copy behind */
+#bg{position:fixed;top:-10%;left:-10%;width:120%;height:120%;object-fit:cover;
+  filter:blur(60px) brightness(0.4) saturate(1.8);z-index:0;
+  transition:filter 0.3s ease-out}
+
+/* Center image — smooth transitions on ALL properties */
+#main{position:fixed;top:50%;left:50%;transform:translate(-50%,-50%);
+  height:92vh;width:auto;max-width:92vh;object-fit:contain;z-index:1;
+  transition:filter 0.15s ease-out,transform 0.12s ease-out,left 0.1s ease-out,top 0.1s ease-out}
+
+/* Vignette overlay */
+#vignette{position:fixed;top:0;left:0;width:100%;height:100%;z-index:2;pointer-events:none;
+  background:radial-gradient(ellipse at center,transparent 40%,rgba(0,0,0,0.7) 100%)}
+
+/* Beat flash overlay */
+#flash{position:fixed;top:0;left:0;width:100%;height:100%;z-index:3;pointer-events:none;
+  background:rgba(247,147,26,0);transition:background 0.08s ease-out}
+
+/* Waveform canvas — center screen, 2/3 height */
+#wave{position:fixed;top:16.5%;left:0;width:100%;height:67vh;z-index:4;pointer-events:none}
+
 #hud{position:fixed;top:0;left:0;right:0;padding:10px 16px;display:flex;justify-content:space-between;
   opacity:0;transition:opacity .3s;pointer-events:none;z-index:10}
-body:hover #hud{opacity:1}body:hover{cursor:default}
+body:hover #hud{opacity:1}
 #hud span{color:rgba(247,147,26,.5);font-family:monospace;font-size:.8rem}
-#prompt-display{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);color:rgba(247,147,26,.4);
+#prompt-display{position:fixed;bottom:10vh;left:50%;transform:translateX(-50%);color:rgba(247,147,26,.4);
   font-family:'Segoe UI',sans-serif;font-size:1rem;letter-spacing:1px;opacity:0;transition:opacity 1s;
-  text-shadow:0 0 10px rgba(0,0,0,.8);pointer-events:none;z-index:10;text-align:center;max-width:80vw}
+  text-shadow:0 0 10px rgba(0,0,0,.8);pointer-events:none;z-index:5;text-align:center;max-width:80vw}
 #prompt-display.show{opacity:1}
 </style></head><body>
-<canvas id="cv"></canvas>
-<img id="si" src="" style="display:none">
-<div id="hud"><span id="info">-- FPS</span></div>
+<!-- Ambilight background: same stream, CSS blurred -->
+<img id="bg" src="">
+<!-- Main center image: direct MJPEG, full speed -->
+<img id="main" src="">
+<!-- Overlays -->
+<div id="vignette"></div>
+<div id="flash"></div>
+<canvas id="wave" width="1920" height="720"></canvas>
+<div id="hud"><span id="info">-- FPS | Click for audio | F=fullscreen</span></div>
 <div id="prompt-display"></div>
 <script>
-const cv=document.getElementById('cv'),ctx=cv.getContext('2d');
-const si=document.getElementById('si');
+const DS='http://localhost:7860';
+const main=document.getElementById('main'),bg=document.getElementById('bg');
+const flash=document.getElementById('flash');
+const waveCv=document.getElementById('wave'),wCtx=waveCv.getContext('2d');
 let currentPrompt='';
 
-// Audio (auto-enable)
+// Audio
 let audioCtx=null,analyser=null,audioOn=false;
 let freqData=null,timeData=null;
 let bass=0,mid=0,treble=0,beat=false,lastBass=0;
 
-// All effects on by default in fullscreen
-const fx={pulse:true,flash:true,hue:true,shake:true,bloom:true,wave:true};
-const mix=0.6;
+// FX from control page
+let fx;try{fx=JSON.parse(localStorage.getItem('zapviz_fx'))}catch{}
+if(!fx)fx={pulse:true,flash:true,hue:true,shake:true,bloom:true,wave:true,vignette:true,strobe:false,mirror:false,invert:false};
+let mix=(parseInt(localStorage.getItem('zapviz_fxmix'))||60)/100;
+setInterval(()=>{try{const f=JSON.parse(localStorage.getItem('zapviz_fx'));if(f)Object.assign(fx,f);
+  mix=(parseInt(localStorage.getItem('zapviz_fxmix'))||60)/100}catch{}},1000);
 
-function resize(){cv.width=window.innerWidth;cv.height=window.innerHeight}
-window.addEventListener('resize',resize);resize();
+// Apply FX toggles to CSS
+setInterval(()=>{
+  document.getElementById('vignette').style.display=fx.vignette?'block':'none';
+  // Mirror via CSS
+  main.style.transform=fx.mirror?'translate(-50%,-50%) scaleX(-1)':'translate(-50%,-50%)';
+},500);
+
+// Beamer resolution
+const params=new URLSearchParams(location.search);
+if(params.get('w'))document.documentElement.requestFullscreen().catch(()=>{});
 
 function startAudio(){
+  if(audioOn)return;
   navigator.mediaDevices.getUserMedia({audio:true}).then(stream=>{
     audioCtx=new AudioContext();analyser=audioCtx.createAnalyser();
     analyser.fftSize=512;analyser.smoothingTimeConstant=0.85;
@@ -1063,49 +1291,105 @@ function startAudio(){
   }).catch(()=>{})
 }
 
-function updateAudio(){
-  if(!audioOn||!analyser)return;
+function audioLoop(){
+  if(!audioOn||!analyser){requestAnimationFrame(audioLoop);return}
   analyser.getByteFrequencyData(freqData);
   analyser.getByteTimeDomainData(timeData);
   const avg=(a,s,e)=>{let v=0;for(let i=s;i<e;i++)v+=a[i];return v/((e-s)*255)};
   bass=avg(freqData,0,8);mid=avg(freqData,8,40);treble=avg(freqData,40,80);
   beat=bass>0.5&&bass-lastBass>0.1;lastBass=bass;
-}
 
-function drawFrame(){
-  updateAudio();
-  const w=cv.width,h=cv.height;
-  if(!si.complete||si.naturalWidth===0){requestAnimationFrame(drawFrame);return}
-  let dx=0,dy=0;
-  if(fx.shake&&audioOn&&bass>0.4){dx=Math.round((Math.random()-0.5)*bass*12*mix);dy=Math.round((Math.random()-0.5)*bass*10*mix)}
-  const sc=fx.pulse&&audioOn?1+bass*0.06*mix:1;
-  const dw=w*sc,dh=h*sc;
-  ctx.clearRect(0,0,w,h);
-  ctx.imageSmoothingEnabled=true;ctx.imageSmoothingQuality='high';
-  ctx.drawImage(si,(w-dw)/2+dx,(h-dh)/2+dy,dw,dh);
-  if(fx.bloom&&audioOn&&treble>0.2){
-    ctx.globalCompositeOperation='lighter';ctx.globalAlpha=treble*0.12*mix;
-    ctx.filter='blur(8px)';ctx.drawImage(cv,0,0);
-    ctx.filter='none';ctx.globalAlpha=1;ctx.globalCompositeOperation='source-over'}
-  if(fx.hue&&audioOn){
-    const hue=mid*360*mix;ctx.filter='hue-rotate('+hue+'deg)';ctx.drawImage(cv,0,0);ctx.filter='none'}
-  if(fx.flash&&audioOn&&beat){
-    ctx.fillStyle='rgba(247,147,26,'+0.12*mix+')';ctx.fillRect(0,0,w,h)}
-  if(fx.wave&&audioOn&&timeData){
-    ctx.strokeStyle='rgba(247,147,26,'+0.3*mix+')';ctx.lineWidth=2;ctx.beginPath();
-    for(let i=0;i<timeData.length;i++){const x=i/timeData.length*w,y=h*0.8+(timeData[i]-128)/128*h*0.1;
-      i===0?ctx.moveTo(x,y):ctx.lineTo(x,y)}
-    ctx.stroke()}
-  requestAnimationFrame(drawFrame);
+  // ─── Effects (work with AND without audio, time-based fallback) ───
+  const t=Date.now()/1000;
+  // Use audio values or time-based simulation
+  const bVal=audioOn?bass:0.3+Math.sin(t*0.8)*0.2;
+  const mVal=audioOn?mid:0.3+Math.sin(t*0.5)*0.15;
+  const tVal=audioOn?treble:0.2+Math.sin(t*1.2)*0.1;
+  const bBeat=audioOn?beat:Math.sin(t*2.5)>0.95;
+
+  // Pulse: scale image
+  const sc=fx.pulse?(1+bVal*0.05*mix):1;
+  const tx=fx.mirror?'scaleX(-1)':'';
+  main.style.transform='translate(-50%,-50%) scale('+sc+') '+tx;
+
+  // Shake: jitter position
+  if(fx.shake&&bVal>0.25){
+    const dx=Math.round((Math.random()-0.5)*bVal*12*mix);
+    const dy=Math.round((Math.random()-0.5)*bVal*10*mix);
+    main.style.left='calc(50% + '+dx+'px)';main.style.top='calc(50% + '+dy+'px)';
+  } else {main.style.left='50%';main.style.top='50%'}
+
+  // Beat flash
+  if(fx.flash&&bBeat){flash.style.background='rgba(247,147,26,'+0.15*mix+')';
+    setTimeout(()=>{flash.style.background='transparent'},80)}
+
+  // Strobe
+  if(fx.strobe&&bBeat){flash.style.background='rgba(255,255,255,'+0.25*mix+')';
+    setTimeout(()=>{flash.style.background='transparent'},50)}
+
+  // Color shift via CSS filter
+  let filters=[];
+  if(fx.hue)filters.push('hue-rotate('+(mVal*360*mix)+'deg)');
+  if(fx.bloom)filters.push('brightness('+(1+tVal*0.3*mix)+')');
+  if(fx.invert&&bVal>0.5)filters.push('invert(1)');
+  main.style.filter=filters.length?filters.join(' '):'none';
+
+  // Ambilight glow intensity
+  bg.style.filter='blur(60px) brightness('+(0.3+bVal*0.3*mix)+') saturate('+(1.5+bVal*mix)+')';
+
+  // Waveform (audio or sine wave fallback)
+  if(fx.wave){
+    const cw=waveCv.width,ch=waveCv.height;
+    waveCv.style.display='block';
+    wCtx.clearRect(0,0,cw,ch);
+    // Multiple layered waves for depth
+    const layers=[
+      {color:'rgba(247,147,26,'+0.4*mix+')',width:3,speed:3,amp:0.35,freq:0.08},
+      {color:'rgba(247,100,0,'+0.2*mix+')',width:2,speed:2,amp:0.25,freq:0.12},
+      {color:'rgba(255,200,50,'+0.15*mix+')',width:1,speed:4.5,amp:0.15,freq:0.05},
+    ];
+    layers.forEach(l=>{
+      wCtx.strokeStyle=l.color;wCtx.lineWidth=l.width;wCtx.beginPath();
+      if(audioOn&&timeData){
+        for(let i=0;i<timeData.length;i++){const x=i/timeData.length*cw;
+          const y=ch/2+(timeData[i]-128)/128*ch*l.amp*(1+bVal*0.5);
+          i===0?wCtx.moveTo(x,y):wCtx.lineTo(x,y)}
+      } else {
+        const pts=300;
+        for(let i=0;i<pts;i++){const x=i/pts*cw;
+          const y=ch/2+Math.sin(t*l.speed+i*l.freq)*ch*l.amp*Math.sin(t*0.7+i*0.02);
+          i===0?wCtx.moveTo(x,y):wCtx.lineTo(x,y)}
+      }
+      wCtx.stroke()});
+  } else {waveCv.style.display='none'}
+
+  // ─── Auto-variation + Effect autopilot ───
+  mix=(parseInt(localStorage.getItem('zapviz_fxmix'))||60)/100;
+  mix*=(0.85+Math.sin(t*0.3)*0.15);
+
+  // Autopilot: randomly toggle effects every 15-30s
+  if(!window._apNext)window._apNext=t+15+Math.random()*15;
+  if(t>window._apNext){
+    const keys=['hue','shake','bloom','flash','mirror','invert','strobe'];
+    const pick=keys[Math.floor(Math.random()*keys.length)];
+    fx[pick]=!fx[pick];
+    // Save back so control page sees it
+    localStorage.setItem('zapviz_fx',JSON.stringify(fx));
+    window._apNext=t+15+Math.random()*15;
+  }
+
+  requestAnimationFrame(audioLoop);
 }
-drawFrame();
+audioLoop();
 
 async function poll(){try{
   const r=await fetch('/api/stream_status');const d=await r.json();
   if(d.ready){
-    if(!si.src.includes('/stream')){si.src='http://localhost:7860/stream';
-      si.onerror=()=>{setTimeout(()=>{si.src='';setTimeout(()=>{si.src='http://localhost:7860/stream'},1000)},2000)}}
-    document.getElementById('info').textContent=(d.fps||0)+' FPS';
+    // Connect both img tags to MJPEG stream (browser handles natively, full speed)
+    if(!main.src.includes('/stream')){main.src=DS+'/stream';
+      main.onerror=()=>{setTimeout(()=>{main.src='';setTimeout(()=>{main.src=DS+'/stream'},1000)},2000)}}
+    if(!bg.src.includes('/stream')){bg.src=DS+'/stream'}
+    document.getElementById('info').textContent=(d.fps||0)+' FPS'+(audioOn?' | Audio ON':' | Click for audio | F=fullscreen');
     if(d.prompt&&d.prompt!==currentPrompt){currentPrompt=d.prompt;const el=document.getElementById('prompt-display');
       el.textContent=currentPrompt;el.classList.add('show');setTimeout(()=>el.classList.remove('show'),4000)}
   }}catch{}}
@@ -1115,7 +1399,6 @@ document.addEventListener('keydown',e=>{
   if(e.key==='f')document.documentElement.requestFullscreen().catch(()=>{});
   if(e.key==='a')startAudio();
 });
-// Auto-start audio on first click
 document.addEventListener('click',()=>{if(!audioOn)startAudio()},{once:true});
 </script></body></html>"""
 
