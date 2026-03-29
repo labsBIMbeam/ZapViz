@@ -27,7 +27,77 @@ GALLERY_DIR = Path(__file__).parent / "gallery"
 GALLERY_DIR.mkdir(exist_ok=True)
 LOGO_IMAGE = "default.png"  # 600B logo
 
-app = FastAPI(title="ZapViz")
+import random
+from contextlib import asynccontextmanager
+
+
+auto_drift_enabled = True
+last_zap_prompt = ""
+
+
+DRIFT_MOODS = [
+    "at night", "in golden light", "underwater", "in neon colors",
+    "in a storm", "at sunset", "frozen in ice", "on fire",
+    "in space", "in the rain", "glowing", "in fog",
+    "cyberpunk", "ancient", "futuristic", "dreamy",
+    "dark and moody", "bright and colorful", "abstract", "geometric",
+]
+
+DRIFT_FALLBACK = [
+    "cosmic nebula stars", "neon city rain", "crystal cave glow",
+    "volcanic lava flow", "aurora mountain night", "zen garden water",
+    "bitcoin orange citadel", "lightning network energy", "ocean bioluminescence",
+]
+
+
+async def feedback_drift_loop():
+    """Randomize feedback every 30 seconds between 0.1 and 0.7."""
+    while True:
+        await asyncio.sleep(30)
+        if not auto_drift_enabled:
+            continue
+        val = round(random.uniform(0.1, 0.7), 2)
+        try:
+            async with httpx.AsyncClient(timeout=3) as client:
+                await client.post(f"{STREAM_URL}/api/feedback", json={"strength": val})
+            logger.info("[drift] feedback → %s", val)
+        except Exception:
+            pass
+
+
+async def prompt_drift_loop():
+    """Every 60s, generate a ~4 word SD prompt variation based on the last zap."""
+    while True:
+        await asyncio.sleep(60)
+        if not auto_drift_enabled:
+            continue
+        try:
+            if last_zap_prompt:
+                # Riff on the zap prompt with a random mood
+                mood = random.choice(DRIFT_MOODS)
+                short = f"{last_zap_prompt} {mood}"
+            else:
+                short = random.choice(DRIFT_FALLBACK)
+            # Keep it ~4 words max
+            words = short.split()[:5]
+            short = " ".join(words)
+            async with httpx.AsyncClient(timeout=5) as client:
+                await client.post(f"{STREAM_URL}/api/prompt", json={"prompt": short})
+            logger.info("[drift] prompt → '%s'", short)
+        except Exception:
+            pass
+
+
+@asynccontextmanager
+async def lifespan(app):
+    t1 = asyncio.create_task(feedback_drift_loop())
+    t2 = asyncio.create_task(prompt_drift_loop())
+    yield
+    t1.cancel()
+    t2.cancel()
+
+
+app = FastAPI(title="ZapViz", lifespan=lifespan)
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 app.mount("/test_images", StaticFiles(directory=str(TEST_IMAGES_DIR)), name="test_images")
 app.mount("/gallery", StaticFiles(directory=str(GALLERY_DIR)), name="gallery")
@@ -159,6 +229,73 @@ async def save_to_gallery(prompt: str, raw_prompt: str, sats: int = 0):
     return None
 
 
+def _save_with_metadata(path: Path, img_bytes: bytes, **meta: str | int) -> None:
+    """Save image with prompt/metadata embedded in EXIF UserComment and PNG tEXt."""
+    from PIL import Image as PILImage
+    from PIL.ExifTags import Base as ExifBase
+
+    img = PILImage.open(io.BytesIO(img_bytes))
+    exif = img.getexif()
+    # Pack all metadata as JSON into EXIF UserComment (tag 0x9286)
+    import json
+    comment = json.dumps({k: v for k, v in meta.items() if v}, ensure_ascii=False)
+    exif[ExifBase.UserComment] = comment
+    # Also set ImageDescription for tools that read that
+    exif[ExifBase.ImageDescription] = meta.get("prompt", "")
+    img.save(path, format="JPEG", quality=92, exif=exif.tobytes())
+
+
+def _read_metadata(path: Path) -> dict:
+    """Read prompt metadata from JPEG EXIF UserComment."""
+    import json
+    from PIL import Image as PILImage
+
+    try:
+        img = PILImage.open(path)
+        exif = img.getexif()
+        comment = exif.get(0x9286, "")
+        if comment and comment.startswith("{"):
+            return json.loads(comment)
+    except Exception:
+        pass
+    return {}
+
+
+def _simplify_prompt(prompt: str) -> str:
+    """Shorten a rich prompt to ~5-8 words for StreamDiffusion. Keep subject + mood."""
+    # Drop common filler phrases
+    remove = [
+        "comic book art style", "comic art style", "cinematic comic style",
+        "concept art style", "digital comic art style", "masterpiece",
+        "dramatic lighting", "dramatic shadows", "bold", "vivid",
+        "detailed", "clean", "smooth", "realistic", "epic",
+    ]
+    short = prompt
+    for r in remove:
+        short = short.replace(r, "")
+    # Collapse commas and whitespace
+    parts = [p.strip() for p in short.split(",") if p.strip()]
+    # Take first 3 meaningful parts
+    result = ", ".join(parts[:3])
+    return result if result else prompt
+
+
+# Load existing gallery images on startup (read prompt from EXIF metadata)
+for f in sorted(GALLERY_DIR.glob("*.jpg")):
+    try:
+        ts = int("".join(c for c in f.stem if c.isdigit()) or "0")
+    except ValueError:
+        ts = 0
+    meta = _read_metadata(f)
+    gallery.append({
+        "filename": f.name,
+        "prompt": meta.get("prompt", ""),
+        "raw_prompt": meta.get("raw_prompt", ""),
+        "sats": meta.get("sats", 0),
+        "timestamp": ts,
+    })
+
+
 # ─── API ───
 
 @app.post("/api/zap")
@@ -170,7 +307,9 @@ async def zap(data: dict):
         return {"status": "error", "reason": "no prompt"}
 
     # Transform with LLM
+    global last_zap_prompt
     prompt = await transform_prompt(raw_prompt)
+    last_zap_prompt = raw_prompt
     logger.info("[zap] '%s' → '%s' (%d sats)", raw_prompt, prompt, sats)
 
     # Generate seed image via API (or fall back to black base)
@@ -190,11 +329,14 @@ async def zap(data: dict):
             seed_bytes = img_path.read_bytes()
             seed_source = "black"
 
-    # Save seed image to gallery
+    # Save seed image to gallery with prompt metadata
     if seed_bytes and seed_source == "api":
         ts = int(time.time() * 1000)
         filename = f"seed_{ts}.jpg"
-        (GALLERY_DIR / filename).write_bytes(seed_bytes)
+        _save_with_metadata(
+            GALLERY_DIR / filename, seed_bytes,
+            prompt=prompt, raw_prompt=raw_prompt, sats=sats,
+        )
         gallery.append({
             "filename": filename,
             "prompt": prompt,
@@ -205,17 +347,35 @@ async def zap(data: dict):
         })
 
     # Send seed image + prompt to StreamDiffusion
-    # Order: feedback/noise first, then image, then prompt (triggers re-prepare + warmup)
+    # Step 1: Load image from API (already done above)
+    # Step 2: Send to StreamDiffusion, wait 1s for it to arrive
+    # Step 3: Lock-in at feedback=0.1 noise=0 for 2 seconds
+    # Step 4: Ramp to feedback=0.6 noise=0.015
     async with httpx.AsyncClient(timeout=15) as client:
-        await client.post(f"{STREAM_URL}/api/feedback", json={"strength": 0.85})
-        await client.post(f"{STREAM_URL}/api/noise", json={"strength": 0.015})
         if seed_bytes:
             b64 = base64.b64encode(seed_bytes).decode()
             await client.post(f"{STREAM_URL}/api/image", json={"image_base64": b64})
-        # Prompt LAST — triggers re-prepare + warmup with seed image loaded
-        await client.post(f"{STREAM_URL}/api/prompt", json={"prompt": prompt})
+        short_prompt = _simplify_prompt(prompt)
+        await client.post(f"{STREAM_URL}/api/prompt", json={"prompt": short_prompt})
+        logger.info("[zap] stream prompt: '%s'", short_prompt)
 
-    logger.info("[zap] seed=%s, streaming prompt", seed_source)
+    async def staged_feedback():
+        # Wait 1s for image to arrive in StreamDiffusion
+        await asyncio.sleep(1)
+        async with httpx.AsyncClient(timeout=5) as client:
+            # Lock-in: seed image dominates for 2 seconds
+            await client.post(f"{STREAM_URL}/api/feedback", json={"strength": 0.1})
+            await client.post(f"{STREAM_URL}/api/noise", json={"strength": 0.0})
+        logger.info("[zap] lock-in at 0.1")
+        await asyncio.sleep(2)
+        async with httpx.AsyncClient(timeout=5) as client:
+            # Evolve: let it drift
+            await client.post(f"{STREAM_URL}/api/feedback", json={"strength": 0.6})
+            await client.post(f"{STREAM_URL}/api/noise", json={"strength": 0.015})
+        logger.info("[zap] ramped to feedback=0.6 noise=0.015")
+
+    asyncio.create_task(staged_feedback())
+    logger.info("[zap] seed=%s, image sent", seed_source)
 
     return {
         "status": "ok",
@@ -230,14 +390,6 @@ async def zap(data: dict):
 async def feed(data: dict):
     """Direct parameter control."""
     async with httpx.AsyncClient(timeout=15) as client:
-        if data.get("image"):
-            img_path = TEST_IMAGES_DIR / data["image"]
-            if img_path.exists():
-                b64 = base64.b64encode(img_path.read_bytes()).decode()
-                await client.post(f"{STREAM_URL}/api/image", json={"image_base64": b64})
-                await client.post(f"{STREAM_URL}/api/reset")
-        if data.get("prompt") is not None:
-            await client.post(f"{STREAM_URL}/api/prompt", json={"prompt": data["prompt"]})
         if data.get("feedback") is not None:
             await client.post(f"{STREAM_URL}/api/feedback", json={"strength": float(data["feedback"])})
         if data.get("noise") is not None:
@@ -246,8 +398,6 @@ async def feed(data: dict):
             await client.post(f"{STREAM_URL}/api/guidance", json={"scale": float(data["guidance"])})
         if data.get("delta") is not None:
             await client.post(f"{STREAM_URL}/api/delta", json={"delta": float(data["delta"])})
-        if data.get("negative_prompt") is not None:
-            await client.post(f"{STREAM_URL}/api/negative", json={"prompt": data["negative_prompt"]})
     return {"status": "ok"}
 
 
@@ -290,31 +440,6 @@ async def show_logo():
     return {"status": "ok"}
 
 
-@app.post("/api/audio")
-async def audio_reactive(data: dict):
-    """Map audio FFT bands to StreamDiffusion parameters for music-reactive visuals."""
-    bass = max(0.0, min(1.0, float(data.get("bass", 0))))
-    mid = max(0.0, min(1.0, float(data.get("mid", 0))))
-    treble = max(0.0, min(1.0, float(data.get("treble", 0))))
-    beat = bool(data.get("beat", False))
-
-    # Map audio → StreamDiffusion params
-    feedback = 0.85 + bass * 0.14          # bass → feedback (0.85–0.99)
-    delta_val = 0.3 + mid * 1.2            # mid → evolution speed (0.3–1.5)
-    noise_val = treble * 0.05              # treble → perturbation (0.0–0.05)
-
-    if beat:
-        noise_val = min(0.1, noise_val + 0.06)  # beat spike
-
-    async with httpx.AsyncClient(timeout=3) as client:
-        await client.post(
-            f"{STREAM_URL}/api/params",
-            json={"feedback": feedback, "noise": noise_val, "delta": delta_val},
-        )
-
-    return {"status": "ok", "feedback": feedback, "delta": delta_val, "noise": noise_val}
-
-
 @app.get("/api/gallery")
 async def get_gallery():
     return {"gallery": gallery}
@@ -351,6 +476,45 @@ async def proxy_frame():
 # ─── Docker control (StreamDiffusion container via WSL) ───
 
 DOCKER_CONTAINER = "streamdiff"
+DOCKER_IMAGE = "streamdiffusion:latest"
+DOCKER_HF_CACHE = "/mnt/g/Tools/StreamDiffusion/hf-cache"
+DOCKER_STREAM_SERVER = "/mnt/g/Github/ZapViz/stream_server.py"
+
+# SD 1.5 model presets — all fit in 12GB VRAM with TensorRT
+# Model presets — reference: github.com/cumulo-autumn/StreamDiffusion
+MODEL_PRESETS = {
+    "kohaku": {
+        "label": "KohakuV2 + LCM (recommended)",
+        "MODEL": "KBlueLeaf/kohaku-v2.1",
+        "STEPS": "22,32,45",
+        "CFG_TYPE": "none",
+    },
+    "dreamshaper": {
+        "label": "DreamShaper 8 (stylized)",
+        "MODEL": "Lykon/dreamshaper-8",
+        "STEPS": "22,32,45",
+        "CFG_TYPE": "none",
+    },
+    "realistic5": {
+        "label": "Realistic Vision 5.1",
+        "MODEL": "SG161222/Realistic_Vision_V5.1_noVAE",
+        "STEPS": "22,32,45",
+        "CFG_TYPE": "none",
+    },
+    "realistic6": {
+        "label": "Realistic Vision 6.0",
+        "MODEL": "SG161222/Realistic_Vision_V6.0_B1_noVAE",
+        "STEPS": "22,32,45",
+        "CFG_TYPE": "none",
+    },
+    "sdturbo": {
+        "label": "SD Turbo (fastest)",
+        "MODEL": "stabilityai/sd-turbo",
+        "LORA": "none",
+        "STEPS": "32",
+        "CFG_TYPE": "none",
+    },
+}
 
 
 async def _wsl_docker(cmd: str, timeout: float = 30) -> tuple[int, str]:
@@ -413,6 +577,61 @@ async def docker_restart():
     return {"status": "error", "detail": out}
 
 
+@app.get("/api/models")
+async def list_models():
+    """List available model presets."""
+    return {"models": {k: v["label"] for k, v in MODEL_PRESETS.items()}}
+
+
+@app.post("/api/docker/switch_model")
+async def switch_model(data: dict):
+    """Recreate Docker container with a different model. Takes ~2-5 min for TensorRT build."""
+    preset_name = data.get("model", "")
+    if preset_name not in MODEL_PRESETS:
+        return {"status": "error", "reason": f"unknown model, use: {list(MODEL_PRESETS.keys())}"}
+
+    preset = MODEL_PRESETS[preset_name]
+    model = preset["MODEL"]
+    logger.info("Switching model to %s (%s)", preset_name, model)
+
+    # Stop and remove old container
+    await _wsl_docker(f"stop {DOCKER_CONTAINER}", timeout=30)
+    await _wsl_docker(f"rm {DOCKER_CONTAINER}", timeout=10)
+
+    # Recreate with new model (use per-preset overrides)
+    lora = preset.get("LORA", "latent-consistency/lcm-lora-sdv1-5")
+    steps = preset.get("STEPS", "22,32,45")
+    cfg_type = preset.get("CFG_TYPE", "none")
+    lora_flag = f"-e LORA={lora} " if lora != "none" else ""
+    env_flags = (
+        f"-e HF_HOME=/cache "
+        f"-e ACCEL=tensorrt "
+        f"-e STEPS={steps} "
+        f"-e CFG_TYPE={cfg_type} "
+        f"-e MODEL={model} "
+        f"-e FEEDBACK=0.85 "
+        f"-e DELTA=0.5 "
+        f"-e NOISE=0.015 "
+        f"-e GUIDANCE=1.2 "
+        f"-e VAE=madebyollin/taesd "
+        f"{lora_flag}"
+    )
+    run_cmd = (
+        f"run -d --name {DOCKER_CONTAINER} --gpus all -p 7860:7860 "
+        f"{env_flags} "
+        f"-v {DOCKER_HF_CACHE}:/cache "
+        f"-v {DOCKER_STREAM_SERVER}:/streamdiffusion/stream_server.py "
+        f"-w /streamdiffusion "
+        f"{DOCKER_IMAGE} "
+        f"bash -c \"pip install 'numpy<2' 'cuda-python<12.4' fastapi uvicorn -q && python stream_server.py\""
+    )
+    code, out = await _wsl_docker(run_cmd, timeout=120)
+    if code == 0:
+        logger.info("Container recreated with model %s", model)
+        return {"status": "switching", "model": preset_name, "label": preset["label"]}
+    return {"status": "error", "detail": out}
+
+
 @app.post("/api/upload")
 async def upload_image(file: UploadFile):
     content = await file.read()
@@ -452,7 +671,7 @@ nav a{color:var(--o);text-decoration:none;font-weight:bold;font-size:0.9rem}
 .c{background:var(--card);border-radius:8px;padding:12px;margin-bottom:10px}
 .c h2{color:var(--o);font-size:0.75rem;margin-bottom:8px;text-transform:uppercase;letter-spacing:1px}
 #sb{position:relative;background:#000;border-radius:8px;overflow:hidden;aspect-ratio:1}
-#sb canvas{width:100%;height:100%;display:block}
+#sb img{width:100%;height:100%;object-fit:contain}
 .b{position:absolute;padding:3px 8px;border-radius:4px;font-size:0.8rem;font-weight:bold;z-index:2}
 #fps{top:8px;right:8px;background:rgba(0,0,0,.7);color:var(--o)}
 #st{top:8px;left:8px}
@@ -468,7 +687,6 @@ input[type=text]:focus{border-color:var(--o);outline:none}
 button{padding:8px 16px;background:var(--o);color:#000;border:none;border-radius:6px;font-weight:bold;cursor:pointer;font-size:.85rem}
 button:hover{opacity:.85}
 .bs{background:#333;color:var(--t)}
-.ba{background:#333;color:var(--t)}.ba.active{background:var(--o);color:#000}
 .bd{background:#600;color:#fff}
 .p{max-height:calc(100vh - 50px);overflow-y:auto}
 pre#raw{font-size:.65rem;color:var(--d);white-space:pre-wrap;max-height:80px;overflow:auto}
@@ -476,13 +694,11 @@ pre#raw{font-size:.65rem;color:var(--d);white-space:pre-wrap;max-height:80px;ove
 .gal img{width:100%;aspect-ratio:1;object-fit:cover;border-radius:4px;cursor:pointer;border:1px solid #222}
 .gal img:hover{border-color:var(--o)}
 #zap-result{font-size:.75rem;color:var(--o);margin-top:6px;min-height:18px;font-style:italic}
-#audio-viz{height:30px;display:flex;gap:2px;align-items:flex-end;margin-top:6px}
-#audio-viz .bar{flex:1;background:var(--o);min-height:2px;border-radius:2px;transition:height 0.1s}
 </style></head><body>
 <nav><a href="/">Control</a><a href="/fullscreen" target="_blank">Fullscreen</a></nav>
 <div class="L">
   <div><div id="sb">
-    <canvas id="cv" width="512" height="512"></canvas>
+    <img id="si" src="">
     <div class="b" id="fps">-- FPS</div>
     <div class="b off" id="st">OFFLINE</div>
   </div></div>
@@ -492,43 +708,23 @@ pre#raw{font-size:.65rem;color:var(--d);white-space:pre-wrap;max-height:80px;ove
       <div class="r"><button onclick="zap()">Zap!</button><button class="bs" onclick="saveFrame()">Save Frame</button><button class="bs" onclick="showLogo()">600B Logo</button></div>
       <div id="zap-result"></div>
     </div>
-    <div class="c"><h2>Parameters</h2>
-      <div class="sr"><label>Feedback</label><input type="range" id="fb" min="0" max="100" value="95" oninput="lv()"><span class="v" id="fb-v">0.95</span></div>
-      <div class="h">0 = always base, 1 = self-feeding (prompt-driven)</div>
-      <div class="sr"><label>Guidance</label><input type="range" id="gs" min="80" max="180" value="120" oninput="lv()"><span class="v" id="gs-v">1.20</span></div>
-      <div class="h">Prompt strength (1.0-1.8 safe range, higher breaks)</div>
-      <div class="sr"><label>Delta</label><input type="range" id="dt" min="0" max="200" value="100" oninput="lv()"><span class="v" id="dt-v">1.00</span></div>
-      <div class="h">Frame-to-frame evolution speed</div>
-      <div class="sr"><label>Noise</label><input type="range" id="ns" min="0" max="100" value="0" oninput="lv()"><span class="v" id="ns-v">0.000</span></div>
-      <div class="h">Per-frame perturbation</div>
-    </div>
-    <div class="c"><h2>Presets</h2>
-      <div class="r">
-        <button class="bs" onclick="ps(0.95,1.2,0.8,0)">Default</button>
-        <button class="bs" onclick="ps(0.98,1.0,0.3,0)">Slow Evolve</button>
-        <button class="bs" onclick="ps(0.9,1.4,1.2,0.01)">Creative</button>
-        <button class="bs" onclick="ps(0.85,1.6,1.5,0.03)">Trippy</button>
-      </div>
-    </div>
-    <div class="c"><h2>Post-FX</h2>
-      <div class="r">
-        <button class="ba" onclick="toggleFx(this,'bloom')">Bloom</button>
-        <button class="ba" onclick="toggleFx(this,'vignette')">Vignette</button>
-        <button class="ba" onclick="toggleFx(this,'scanlines')">Scanlines</button>
-        <button class="ba" onclick="toggleFx(this,'chroma')">Chroma</button>
-        <button class="ba" onclick="toggleFx(this,'saturate')">Saturate</button>
-      </div>
-      <div class="sr" style="margin-top:8px"><label>FX Intensity</label><input type="range" id="fxi" min="0" max="100" value="50" oninput="updateFxIntensity()"><span class="v" id="fxi-v">50%</span></div>
-    </div>
-    <div class="c"><h2>Audio Reactive</h2>
-      <div class="r">
-        <button class="ba" id="audio-btn" onclick="toggleAudio()">Enable Mic</button>
-      </div>
-      <div id="audio-viz"><div class="bar" id="bar-bass"></div><div class="bar" id="bar-mid"></div><div class="bar" id="bar-treble"></div></div>
+    <div class="c"><h2>SD Prompt Override</h2>
+      <input type="text" id="sdpr" placeholder="direct prompt to StreamDiffusion (no image gen)">
+      <div class="r"><button class="bs" onclick="sdOverride()">Set SD Prompt</button></div>
     </div>
     <div class="c"><h2>Negative Prompt</h2>
       <input type="text" id="neg" value="blurry, low quality, deformed, artifacts, noise, text, letters, words">
-      <div class="r"><button class="bs" onclick="sn()">Apply</button></div>
+      <div class="r"><button class="bs" onclick="setNeg()">Apply</button></div>
+    </div>
+    <div class="c"><h2>Parameters</h2>
+      <div class="sr"><label>Feedback</label><input type="range" id="fb" min="0" max="100" value="60" oninput="lv()"><span class="v" id="fb-v">0.60</span></div>
+      <div class="h">Low = more base image, High = self-feeding loop</div>
+      <div class="sr"><label>Noise</label><input type="range" id="ns" min="0" max="100" value="15" oninput="lv()"><span class="v" id="ns-v">0.015</span></div>
+      <div class="h">Per-frame perturbation (creates movement)</div>
+      <div class="sr"><label>Guidance</label><input type="range" id="gs" min="50" max="200" value="120" oninput="lv()"><span class="v" id="gs-v">1.20</span></div>
+      <div class="h">Prompt strength</div>
+      <div class="sr"><label>Delta</label><input type="range" id="dt" min="0" max="200" value="50" oninput="lv()"><span class="v" id="dt-v">0.50</span></div>
+      <div class="h">Frame-to-frame evolution speed</div>
     </div>
     <div class="c"><h2>Gallery</h2>
       <div class="gal" id="gal"></div>
@@ -540,6 +736,9 @@ pre#raw{font-size:.65rem;color:var(--d);white-space:pre-wrap;max-height:80px;ove
         <button class="bd" onclick="dockerCmd('stop')">Stop</button>
       </div>
       <div id="docker-status" style="font-size:.75rem;color:var(--d);margin-top:6px">checking...</div>
+      <h2 style="margin-top:10px">Model</h2>
+      <div class="r" id="model-btns"></div>
+      <div id="model-status" style="font-size:.75rem;color:var(--d);margin-top:6px"></div>
     </div>
     <div class="c"><h2>Status</h2><pre id="raw">{}</pre></div>
   </div>
@@ -547,69 +746,6 @@ pre#raw{font-size:.65rem;color:var(--d);white-space:pre-wrap;max-height:80px;ove
 <script>
 const DS='http://localhost:7860';
 let _t=null;
-const cv=document.getElementById('cv'),ctx=cv.getContext('2d');
-
-// ─── Post-FX state ───
-const fx={bloom:false,vignette:false,scanlines:false,chroma:false,saturate:false};
-let fxIntensity=0.5;
-
-function toggleFx(btn,name){fx[name]=!fx[name];btn.classList.toggle('active')}
-function updateFxIntensity(){fxIntensity=document.getElementById('fxi').value/100;document.getElementById('fxi-v').textContent=Math.round(fxIntensity*100)+'%'}
-
-function applyPostFx(){
-  const i=fxIntensity;
-  if(fx.bloom){ctx.globalCompositeOperation='lighter';ctx.globalAlpha=0.12*i;ctx.filter=`blur(${8*i}px)`;ctx.drawImage(cv,0,0);ctx.filter='none';ctx.globalAlpha=1;ctx.globalCompositeOperation='source-over'}
-  if(fx.saturate){ctx.filter=`saturate(${1+1.5*i})`;ctx.drawImage(cv,0,0);ctx.filter='none'}
-  if(fx.chroma){ctx.globalCompositeOperation='lighter';ctx.globalAlpha=0.06*i;ctx.drawImage(cv,Math.round(2*i),0);ctx.globalAlpha=1;ctx.globalCompositeOperation='source-over'}
-  if(fx.vignette){const g=ctx.createRadialGradient(256,256,100,256,256,360);g.addColorStop(0,'transparent');g.addColorStop(1,`rgba(0,0,0,${0.7*i})`);ctx.fillStyle=g;ctx.fillRect(0,0,512,512)}
-  if(fx.scanlines){ctx.fillStyle=`rgba(0,0,0,${0.08*i})`;for(let y=0;y<512;y+=3)ctx.fillRect(0,y,512,1)}
-}
-
-// ─── Direct MJPEG stream → Canvas ───
-const mjpeg=new Image();
-mjpeg.src=DS+'/stream';
-function drawLoop(){
-  if(mjpeg.complete&&mjpeg.naturalWidth>0){ctx.drawImage(mjpeg,0,0,512,512);applyPostFx()}
-  requestAnimationFrame(drawLoop)}
-mjpeg.onload=()=>{drawLoop()};
-mjpeg.onerror=()=>{setTimeout(()=>{mjpeg.src='';setTimeout(()=>{mjpeg.src=DS+'/stream'},1000)},2000)};
-
-// ─── Audio Reactive ───
-let audioCtx=null,analyser=null,audioStream=null,audioActive=false,audioInterval=null;
-
-function toggleAudio(){
-  const btn=document.getElementById('audio-btn');
-  if(audioActive){stopAudio();btn.textContent='Enable Mic';btn.classList.remove('active');return}
-  navigator.mediaDevices.getUserMedia({audio:true}).then(stream=>{
-    audioStream=stream;audioCtx=new AudioContext();analyser=audioCtx.createAnalyser();
-    analyser.fftSize=256;analyser.smoothingTimeConstant=0.8;
-    audioCtx.createMediaStreamSource(stream).connect(analyser);
-    audioActive=true;btn.textContent='Mic Active';btn.classList.add('active');
-    audioInterval=setInterval(sendAudio,100);
-  }).catch(err=>{console.error('Mic access denied:',err)})
-}
-
-function stopAudio(){
-  audioActive=false;clearInterval(audioInterval);
-  if(audioStream)audioStream.getTracks().forEach(t=>t.stop());
-  if(audioCtx)audioCtx.close();audioCtx=null;analyser=null;audioStream=null;
-}
-
-function sendAudio(){
-  if(!analyser)return;
-  const data=new Uint8Array(analyser.frequencyBinCount);
-  analyser.getByteFrequencyData(data);
-  const avg=(arr)=>arr.reduce((a,b)=>a+b,0)/arr.length/255;
-  const bass=avg(data.slice(0,8)),mid=avg(data.slice(8,40)),treble=avg(data.slice(40,80));
-  // Simple beat detection: bass spike above threshold
-  const beat=bass>0.6;
-  // Update viz bars
-  document.getElementById('bar-bass').style.height=Math.round(bass*30)+'px';
-  document.getElementById('bar-mid').style.height=Math.round(mid*30)+'px';
-  document.getElementById('bar-treble').style.height=Math.round(treble*30)+'px';
-  fetch('/api/audio',{method:'POST',headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({bass,mid,treble,beat})}).catch(()=>{})
-}
 
 // ─── Controls ───
 function gv(id){return document.getElementById(id).value}
@@ -625,24 +761,30 @@ async function zap(){
 }
 
 function lv(){
-  const fb=gv('fb')/100,gs=gv('gs')/100,dt=gv('dt')/100,ns=gv('ns')/1000;
+  const fb=gv('fb')/100,ns=gv('ns')/1000,gs=gv('gs')/100,dt=gv('dt')/100;
   document.getElementById('fb-v').textContent=fb.toFixed(2);
+  document.getElementById('ns-v').textContent=ns.toFixed(3);
   document.getElementById('gs-v').textContent=gs.toFixed(2);
   document.getElementById('dt-v').textContent=dt.toFixed(2);
-  document.getElementById('ns-v').textContent=ns.toFixed(3);
   clearTimeout(_t);_t=setTimeout(()=>{
     fetch('/api/feed',{method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({feedback:fb,noise:ns,guidance:gs,delta:dt})}).catch(console.error)},300)
+      body:JSON.stringify({feedback:fb,noise:ns,guidance:gs,delta:dt})}).catch(console.error)},500)
 }
 
-async function sn(){await fetch('/api/feed',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({negative_prompt:gv('neg')})})}
+async function setNeg(){
+  const n=gv('neg');
+  await fetch(DS+'/api/negative',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({prompt:n})});
+  document.getElementById('zap-result').textContent='Negative: '+n;
+}
+
+async function sdOverride(){
+  const p=gv('sdpr');if(!p)return;
+  await fetch(DS+'/api/prompt',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({prompt:p})});
+  document.getElementById('zap-result').textContent='SD prompt: '+p;
+}
+
 async function saveFrame(){await fetch('/api/save_frame',{method:'POST'});loadGallery()}
 async function showLogo(){await fetch('/api/logo',{method:'POST'})}
-
-function ps(fb,gs,dt,ns){
-  document.getElementById('fb').value=fb*100;document.getElementById('gs').value=gs*100;
-  document.getElementById('dt').value=dt*100;document.getElementById('ns').value=ns*1000;lv()
-}
 
 async function loadGallery(){
   const r=await fetch('/api/gallery');const d=await r.json();
@@ -659,13 +801,16 @@ async function loadGallery(){
 async function poll(){try{
   const r=await fetch('/api/stream_status');const d=await r.json();
   const s=document.getElementById('st');
-  if(d.ready){s.textContent='LIVE';s.className='b on';document.getElementById('fps').textContent=(d.fps||0)+' FPS'}
+  if(d.ready){s.textContent='LIVE';s.className='b on';document.getElementById('fps').textContent=(d.fps||0)+' FPS';
+    const img=document.getElementById('si');if(!img.src.includes('/stream')){img.src=DS+'/stream';
+      img.onerror=()=>{setTimeout(()=>{img.src='';setTimeout(()=>{img.src=DS+'/stream'},1000)},2000)}}}
   else{s.textContent='OFFLINE';s.className='b off';document.getElementById('fps').textContent='-- FPS'}
   document.getElementById('raw').textContent=JSON.stringify(d,null,2)
 }catch{document.getElementById('st').textContent='OFFLINE';document.getElementById('st').className='b off'}}
 
 document.getElementById('pr').addEventListener('keydown',e=>{if(e.key==='Enter')zap()});
-document.getElementById('neg').addEventListener('keydown',e=>{if(e.key==='Enter')sn()});
+document.getElementById('sdpr').addEventListener('keydown',e=>{if(e.key==='Enter')sdOverride()});
+document.getElementById('neg').addEventListener('keydown',e=>{if(e.key==='Enter')setNeg()});
 // ─── Docker control ───
 async function dockerCmd(action){
   const el=document.getElementById('docker-status');el.textContent=action+'ing...';
@@ -679,8 +824,39 @@ async function pollDocker(){
     const s=d.status;el.textContent='Container: '+s;
     el.style.color=s==='running'?'#0a0':'#a00'}catch{}}
 
-setInterval(poll,2000);poll();lv();loadGallery();
-setInterval(pollDocker,5000);pollDocker();
+// ─── Model switching ───
+async function loadModels(){
+  try{const r=await fetch('/api/models');const d=await r.json();
+    const c=document.getElementById('model-btns');c.innerHTML='';
+    Object.entries(d.models).forEach(([k,label])=>{
+      const b=document.createElement('button');b.className='bs';b.textContent=label.split('(')[0].trim();
+      b.title=label;b.onclick=()=>switchModel(k);c.appendChild(b)})}catch{}}
+
+async function switchModel(name){
+  const el=document.getElementById('model-status');
+  el.textContent='Switching model... (TensorRT rebuild ~2-5 min)';el.style.color='var(--o)';
+  try{const r=await fetch('/api/docker/switch_model',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({model:name})});const d=await r.json();
+    el.textContent=d.status==='switching'?'Building: '+d.label:d.reason||d.detail||d.status}
+  catch(e){el.textContent='error: '+e.message}
+}
+
+// Sync sliders from server on load (don't push defaults)
+async function syncSliders(){
+  try{const r=await fetch('/api/stream_status');const d=await r.json();
+    if(d.ready){
+      document.getElementById('fb').value=Math.round((d.feedback||0.6)*100);
+      document.getElementById('ns').value=Math.round((d.noise||0.015)*1000);
+      document.getElementById('gs').value=Math.round((d.guidance_scale||1.2)*100);
+      document.getElementById('dt').value=Math.round((d.delta||0.5)*100);
+      document.getElementById('fb-v').textContent=(d.feedback||0.6).toFixed(2);
+      document.getElementById('ns-v').textContent=(d.noise||0.015).toFixed(3);
+      document.getElementById('gs-v').textContent=(d.guidance_scale||1.2).toFixed(2);
+      document.getElementById('dt-v').textContent=(d.delta||0.5).toFixed(2);
+    }}catch{}}
+
+setInterval(poll,2000);poll();syncSliders();loadGallery();
+setInterval(pollDocker,5000);pollDocker();loadModels();
 </script></body></html>"""
 
 
@@ -691,7 +867,7 @@ FULLSCREEN_HTML = """<!DOCTYPE html>
 <title>ZapViz</title>
 <style>
 *{margin:0;padding:0}body{background:#000;overflow:hidden;cursor:none}
-canvas{width:100vw;height:100vh;display:block;object-fit:contain;image-rendering:auto}
+img{width:100vw;height:100vh;object-fit:contain}
 #hud{position:fixed;top:0;left:0;right:0;padding:10px 16px;display:flex;justify-content:space-between;
   opacity:0;transition:opacity .3s;pointer-events:none;z-index:10}
 body:hover #hud{opacity:1}
@@ -702,90 +878,25 @@ body:hover{cursor:default}
   text-shadow:0 0 10px rgba(0,0,0,.8);pointer-events:none;z-index:10;text-align:center;max-width:80vw}
 #prompt-display.show{opacity:1}
 </style></head><body>
-<canvas id="cv"></canvas>
-<div id="hud"><span id="info">-- FPS</span><span id="fx-label"></span></div>
+<img id="s" src="" alt="">
+<div id="hud"><span id="info">-- FPS</span></div>
 <div id="prompt-display"></div>
 <script>
 const DS='http://localhost:7860';
-let cv=document.getElementById('cv'),ctx=cv.getContext('2d');
-let lastPrompt='',fxMode=0;
-const fxModes=['none','bloom','vignette','scanlines','dream','rave'];
-
-// Resize canvas to window
-function resize(){cv.width=window.innerWidth;cv.height=window.innerHeight}
-window.addEventListener('resize',resize);resize();
-
-// ─── Post-FX (fullscreen optimized) ───
-function applyFx(mode){
-  const w=cv.width,h=cv.height,cx=w/2,cy=h/2;
-  if(mode==='bloom'||mode==='dream'){
-    ctx.globalCompositeOperation='lighter';ctx.globalAlpha=mode==='dream'?0.18:0.1;
-    ctx.filter=mode==='dream'?'blur(12px) saturate(1.5)':'blur(6px)';
-    ctx.drawImage(cv,0,0);ctx.filter='none';ctx.globalAlpha=1;ctx.globalCompositeOperation='source-over';
-  }
-  if(mode==='saturate'||mode==='rave'){
-    const hue=mode==='rave'?Date.now()/20%360:0;
-    ctx.filter=`saturate(${mode==='rave'?2.5:1.8}) hue-rotate(${hue}deg)`;ctx.drawImage(cv,0,0);ctx.filter='none';
-  }
-  if(mode==='vignette'||mode==='dream'){
-    const r=Math.max(w,h)*0.7;const g=ctx.createRadialGradient(cx,cy,r*0.3,cx,cy,r);
-    g.addColorStop(0,'transparent');g.addColorStop(1,'rgba(0,0,0,0.65)');ctx.fillStyle=g;ctx.fillRect(0,0,w,h);
-  }
-  if(mode==='scanlines'){ctx.fillStyle='rgba(0,0,0,0.06)';for(let y=0;y<h;y+=3)ctx.fillRect(0,y,w,1)}
-}
-
-// ─── Direct MJPEG stream → Canvas (upscaled) ───
-const mjpeg=new Image();
-mjpeg.src=DS+'/stream';
-function drawLoop(){
-  if(mjpeg.complete&&mjpeg.naturalWidth>0){
-    ctx.imageSmoothingEnabled=true;ctx.imageSmoothingQuality='high';
-    ctx.drawImage(mjpeg,0,0,cv.width,cv.height);applyFx(fxModes[fxMode])}
-  requestAnimationFrame(drawLoop)}
-mjpeg.onload=()=>{drawLoop()};
-mjpeg.onerror=()=>{setTimeout(()=>{mjpeg.src='';setTimeout(()=>{mjpeg.src=DS+'/stream'},1000)},2000)};
-
-// ─── Status poll ───
 let currentPrompt='';
-async function poll(){try{
-  const r=await fetch('/api/stream_status');const d=await r.json();
-  document.getElementById('info').textContent=(d.fps||0)+' FPS';
-  // Show prompt when it changes
-  if(d.prompt&&d.prompt!==currentPrompt){
-    currentPrompt=d.prompt;const el=document.getElementById('prompt-display');
-    el.textContent=currentPrompt;el.classList.add('show');
-    setTimeout(()=>el.classList.remove('show'),4000);
-  }
-}catch{}}
-setInterval(poll,2000);poll();
+async function p(){try{const r=await fetch('/api/stream_status');const d=await r.json();
+if(d.ready){const img=document.getElementById('s');
+if(!img.src.includes('/stream')){img.src=DS+'/stream';
+img.onerror=()=>{setTimeout(()=>{img.src='';setTimeout(()=>{img.src=DS+'/stream'},1000)},2000)}}
+document.getElementById('info').textContent=(d.fps||0)+' FPS';
+if(d.prompt&&d.prompt!==currentPrompt){currentPrompt=d.prompt;const el=document.getElementById('prompt-display');
+el.textContent=currentPrompt;el.classList.add('show');setTimeout(()=>el.classList.remove('show'),4000)}}}catch{}}
+p();setInterval(p,3000);
 
 // ─── Keyboard controls ───
 document.addEventListener('keydown',e=>{
   if(e.key==='f')document.documentElement.requestFullscreen().catch(()=>{});
-  if(e.key===' '||e.key==='e'){fxMode=(fxMode+1)%fxModes.length;
-    document.getElementById('fx-label').textContent=fxModes[fxMode]==='none'?'':'FX: '+fxModes[fxMode]}
-  // Audio toggle with 'a'
-  if(e.key==='a')toggleAudio();
 });
-
-// ─── Audio reactive (fullscreen) ───
-let audioCtx=null,analyser=null,audioActive=false;
-function toggleAudio(){
-  if(audioActive){audioActive=false;if(audioCtx)audioCtx.close();audioCtx=null;return}
-  navigator.mediaDevices.getUserMedia({audio:true}).then(stream=>{
-    audioCtx=new AudioContext();analyser=audioCtx.createAnalyser();
-    analyser.fftSize=256;analyser.smoothingTimeConstant=0.8;
-    audioCtx.createMediaStreamSource(stream).connect(analyser);
-    audioActive=true;setInterval(()=>{
-      if(!analyser)return;const data=new Uint8Array(analyser.frequencyBinCount);
-      analyser.getByteFrequencyData(data);
-      const avg=(arr)=>arr.reduce((a,b)=>a+b,0)/arr.length/255;
-      const bass=avg(data.slice(0,8)),mid=avg(data.slice(8,40)),treble=avg(data.slice(40,80));
-      fetch('/api/audio',{method:'POST',headers:{'Content-Type':'application/json'},
-        body:JSON.stringify({bass,mid,treble,beat:bass>0.6})}).catch(()=>{})
-    },100)
-  }).catch(()=>{})
-}
 </script></body></html>"""
 
 

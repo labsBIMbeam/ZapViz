@@ -65,9 +65,9 @@ def init_wrapper():
     print(f"[stream] Prompt: {current_prompt}")
 
     accel = os.environ.get("ACCEL", "tensorrt")
-    steps = [int(x) for x in os.environ.get("STEPS", "32").split(",")]
-    cfg = os.environ.get("CFG_TYPE", "self")
-    model = os.environ.get("MODEL", "Lykon/dreamshaper-8")
+    steps = [int(x) for x in os.environ.get("STEPS", "22,32,45").split(",")]
+    cfg = os.environ.get("CFG_TYPE", "none")
+    model = os.environ.get("MODEL", "KBlueLeaf/kohaku-v2.1")
     vae = os.environ.get("VAE", "madebyollin/taesd")
     print(f"[stream] Model: {model}, Accel: {accel}, Steps: {steps}, CFG: {cfg}")
 
@@ -78,10 +78,13 @@ def init_wrapper():
     else:
         vae_kwargs["use_tiny_vae"] = False
 
+    lora = os.environ.get("LORA", "latent-consistency/lcm-lora-sdv1-5")
+    lora_kwargs = {"lcm_lora_id": lora} if lora else {}
+    print(f"[stream] LoRA: {lora or 'none'}")
+
     wrapper = StreamDiffusionWrapper(
         mode="img2img",
         model_id_or_path=model,
-        lcm_lora_id=os.environ.get("LORA", "latent-consistency/lcm-lora-sdv1-5"),
         device=torch.device("cuda"),
         dtype=torch.float16,
         acceleration=accel,
@@ -89,6 +92,7 @@ def init_wrapper():
         warmup=10,
         use_safety_checker=False,
         cfg_type=cfg,
+        **lora_kwargs,
         **vae_kwargs,
     )
 
