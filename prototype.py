@@ -135,13 +135,87 @@ async def prompt_drift_loop():
             pass
 
 
+seen_payments: set[str] = set()
+
+
+async def lnbits_poll_loop():
+    """Poll LNbits for new incoming payments with comments. Triggers zap on new ones."""
+    global total_sats, total_zaps
+    if not settings.lnbits_url or not settings.lnbits_api_key:
+        logger.info("[lnbits] No LNbits config, polling disabled")
+        return
+    logger.info("[lnbits] Polling %s every 10s", settings.lnbits_url)
+    # Load recent payment hashes to avoid replaying old ones on startup
+    # But keep the most recent one UN-seen so we can test immediately
+    try:
+        async with httpx.AsyncClient(timeout=10) as client:
+            r = await client.get(
+                f"{settings.lnbits_url}/api/v1/payments?limit=20",
+                headers={"X-Api-Key": settings.lnbits_api_key},
+            )
+            all_payments = r.json()
+            # Mark all except the newest incoming as seen
+            for p in all_payments[1:]:  # skip first (newest)
+                seen_payments.add(p.get("payment_hash", ""))
+        logger.info("[lnbits] Loaded %d existing payments (newest kept fresh)", len(seen_payments))
+    except Exception as e:
+        logger.warning("[lnbits] Init failed: %s", e)
+
+    while True:
+        await asyncio.sleep(10)
+        try:
+            async with httpx.AsyncClient(timeout=10) as client:
+                r = await client.get(
+                    f"{settings.lnbits_url}/api/v1/payments?limit=10",
+                    headers={"X-Api-Key": settings.lnbits_api_key},
+                )
+                for p in r.json():
+                    ph = p.get("payment_hash", "")
+                    amount = p.get("amount", 0)
+                    memo = p.get("memo", "").strip()
+                    extra = p.get("extra", {})
+                    comment = extra.get("comment", "") if isinstance(extra, dict) else ""
+
+                    # Only incoming (positive), unseen, with comment
+                    if amount <= 0 or ph in seen_payments:
+                        continue
+                    seen_payments.add(ph)
+
+                    sats = amount // 1000 if amount > 1000 else amount
+                    prompt_text = comment or memo or "surprise me"
+                    if len(prompt_text) > 150:
+                        prompt_text = prompt_text[:150]
+
+                    # Skip if below minimum
+                    if sats < settings.min_sats:
+                        continue
+
+                    total_sats += sats
+                    total_zaps += 1
+                    payments.insert(0, {
+                        "sats": sats,
+                        "prompt": prompt_text,
+                        "timestamp": int(time.time()),
+                        "payment_hash": ph[:16],
+                    })
+                    if len(payments) > 50:
+                        payments.pop()
+
+                    logger.info("[lnbits] New zap! %d sats — '%s'", sats, prompt_text)
+                    await zap({"prompt": prompt_text, "sats": sats})
+        except Exception as e:
+            logger.warning("[lnbits] Poll error: %s", e)
+
+
 @asynccontextmanager
 async def lifespan(app):
     t1 = asyncio.create_task(feedback_drift_loop())
     t2 = asyncio.create_task(prompt_drift_loop())
+    t3 = asyncio.create_task(lnbits_poll_loop())
     yield
     t1.cancel()
     t2.cancel()
+    t3.cancel()
 
 
 app = FastAPI(title="ZapViz", lifespan=lifespan)
@@ -350,6 +424,21 @@ total_zaps = 0
 
 
 # ─── API ───
+
+@app.get("/api/qr")
+async def get_qr():
+    """Generate QR code for the LNURLp payment link."""
+    import qrcode
+
+    lnurl = settings.lnbits_lnurlp or ""
+    if not lnurl:
+        return {"error": "no LNURL configured"}
+    qr = qrcode.make(lnurl, box_size=6, border=2)
+    buf = io.BytesIO()
+    qr.save(buf, format="PNG")
+    buf.seek(0)
+    return StreamingResponse(buf, media_type="image/png")
+
 
 @app.post("/api/paid")
 async def webhook_paid(request: Request):
@@ -893,6 +982,16 @@ pre#raw{font-size:.6rem;color:var(--d);white-space:pre-wrap;max-height:50px;over
       <div class="r"><button onclick="zap()">Zap!</button><button class="bs" onclick="saveFrame()">Save</button></div>
       <div id="zap-result"></div>
     </div>
+    <div class="c"><h2>Pay to Zap</h2>
+      <div style="display:flex;gap:10px;align-items:center">
+        <img id="qr" src="/api/qr" style="width:120px;height:120px;border-radius:6px;background:#fff;padding:4px">
+        <div style="font-size:.7rem;color:var(--d)">
+          <div>Scan with Lightning wallet</div>
+          <div>Send sats + prompt as memo</div>
+          <div style="color:var(--o);margin-top:4px">Min: 21 sats</div>
+        </div>
+      </div>
+    </div>
     <div class="two-col">
       <div class="c"><h2>SD Prompt</h2>
         <input type="text" id="sdpr" placeholder="override SD prompt">
@@ -1315,6 +1414,10 @@ body:hover #hud{opacity:1}
 <div id="vignette"></div>
 <div id="flash"></div>
 <canvas id="wave" width="1920" height="720"></canvas>
+<div id="qr-box" style="position:fixed;bottom:16px;right:16px;z-index:6;text-align:center;opacity:0.7;transition:opacity .3s">
+  <img src="/api/qr" style="width:100px;height:100px;border-radius:8px;background:#fff;padding:4px;display:block">
+  <div style="color:rgba(247,147,26,.6);font-size:.6rem;margin-top:2px;font-family:monospace">scan to zap</div>
+</div>
 <div id="hud"><span id="info">-- FPS | Click for audio | F=fullscreen</span></div>
 <div id="prompt-display"></div>
 <script>
