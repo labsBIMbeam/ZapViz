@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import io
+import json
 import logging
 import math
 import time
@@ -33,6 +34,7 @@ from contextlib import asynccontextmanager
 
 
 auto_drift_enabled = False  # UI handles feedback randomize now
+sd_prompt_prefix = ""  # Manual style prefix, prepended to ALL SD prompts
 
 
 DRIFT_PLACES = [
@@ -137,7 +139,7 @@ async def prompt_drift_loop():
             # Keep max 5 words
             short = " ".join(result.split()[:5])
             async with httpx.AsyncClient(timeout=5) as client:
-                await client.post(f"{STREAM_URL}/api/prompt", json={"prompt": short})
+                await client.post(f"{STREAM_URL}/api/prompt", json={"prompt": _apply_prefix(short)})
             logger.info("[drift] prompt → '%s'", short)
         except Exception:
             pass
@@ -146,73 +148,73 @@ async def prompt_drift_loop():
 seen_payments: set[str] = set()
 
 
-async def lnbits_poll_loop():
-    """Poll LNbits for new incoming payments with comments. Triggers zap on new ones."""
+async def _check_new_payments() -> None:
+    """Fetch recent payments from list API and process any unseen ones."""
     global total_sats, total_zaps
+    try:
+        async with httpx.AsyncClient(timeout=10) as client:
+            r = await client.get(
+                f"{settings.lnbits_url}/api/v1/payments?limit=5",
+                headers={"X-Api-Key": settings.lnbits_api_key},
+            )
+            for p in r.json():
+                ph = p.get("payment_hash", "")
+                amount = p.get("amount", 0)
+                if amount <= 0 or ph in seen_payments:
+                    continue
+                seen_payments.add(ph)
+
+                memo = p.get("memo", "").strip()
+                extra = p.get("extra", {})
+                comment = extra.get("comment", "") if isinstance(extra, dict) else ""
+
+                sats = amount // 1000 if amount > 1000 else amount
+                prompt_text = comment or memo or "surprise me"
+                if len(prompt_text) > 150:
+                    prompt_text = prompt_text[:150]
+                if sats < settings.min_sats:
+                    continue
+
+                total_sats += sats
+                total_zaps += 1
+                payments.insert(0, {
+                    "sats": sats,
+                    "prompt": prompt_text,
+                    "timestamp": int(time.time()),
+                    "payment_hash": ph[:16],
+                })
+                if len(payments) > 50:
+                    payments.pop()
+
+                logger.info("[lnbits] Zap! %d sats — '%s'", sats, prompt_text)
+                await zap({"prompt": prompt_text, "sats": sats})
+    except Exception as e:
+        logger.warning("[lnbits] Payment check failed: %s", e)
+
+
+async def lnbits_poll_loop():
+    """Poll LNbits every 10s for new payments. Simple and reliable."""
     if not settings.lnbits_url or not settings.lnbits_api_key:
         logger.info("[lnbits] No LNbits config, polling disabled")
         return
-    logger.info("[lnbits] Polling %s every 10s", settings.lnbits_url)
-    # Load recent payment hashes to avoid replaying old ones on startup
-    # But keep the most recent one UN-seen so we can test immediately
+
+    # Mark existing payments as seen
     try:
         async with httpx.AsyncClient(timeout=10) as client:
             r = await client.get(
                 f"{settings.lnbits_url}/api/v1/payments?limit=20",
                 headers={"X-Api-Key": settings.lnbits_api_key},
             )
-            all_payments = r.json()
-            # Mark all except the newest incoming as seen
-            for p in all_payments[1:]:  # skip first (newest)
+            for p in r.json()[1:]:  # skip newest
                 seen_payments.add(p.get("payment_hash", ""))
-        logger.info("[lnbits] Loaded %d existing payments (newest kept fresh)", len(seen_payments))
-    except Exception as e:
-        logger.warning("[lnbits] Init failed: %s", e)
+        logger.info("[lnbits] Loaded %d existing payments", len(seen_payments))
+    except Exception:
+        pass
 
+    logger.info("[lnbits] Polling %s every 10s", settings.lnbits_url)
     while True:
         await asyncio.sleep(10)
-        try:
-            async with httpx.AsyncClient(timeout=10) as client:
-                r = await client.get(
-                    f"{settings.lnbits_url}/api/v1/payments?limit=10",
-                    headers={"X-Api-Key": settings.lnbits_api_key},
-                )
-                for p in r.json():
-                    ph = p.get("payment_hash", "")
-                    amount = p.get("amount", 0)
-                    memo = p.get("memo", "").strip()
-                    extra = p.get("extra", {})
-                    comment = extra.get("comment", "") if isinstance(extra, dict) else ""
-
-                    # Only incoming (positive), unseen, with comment
-                    if amount <= 0 or ph in seen_payments:
-                        continue
-                    seen_payments.add(ph)
-
-                    sats = amount // 1000 if amount > 1000 else amount
-                    prompt_text = comment or memo or "surprise me"
-                    if len(prompt_text) > 150:
-                        prompt_text = prompt_text[:150]
-
-                    # Skip if below minimum
-                    if sats < settings.min_sats:
-                        continue
-
-                    total_sats += sats
-                    total_zaps += 1
-                    payments.insert(0, {
-                        "sats": sats,
-                        "prompt": prompt_text,
-                        "timestamp": int(time.time()),
-                        "payment_hash": ph[:16],
-                    })
-                    if len(payments) > 50:
-                        payments.pop()
-
-                    logger.info("[lnbits] New zap! %d sats — '%s'", sats, prompt_text)
-                    await zap({"prompt": prompt_text, "sats": sats})
-        except Exception as e:
-            logger.warning("[lnbits] Poll error: %s", e)
+        await _check_new_payments()
 
 
 @asynccontextmanager
@@ -448,6 +450,27 @@ async def get_qr():
     return StreamingResponse(buf, media_type="image/png")
 
 
+def _apply_prefix(prompt: str) -> str:
+    """Prepend the manual SD style prefix to any prompt."""
+    if sd_prompt_prefix:
+        return f"{sd_prompt_prefix}, {prompt}"
+    return prompt
+
+
+@app.post("/api/sd_prefix")
+async def set_sd_prefix(data: dict):
+    """Set a manual style prefix for all SD prompts."""
+    global sd_prompt_prefix
+    sd_prompt_prefix = data.get("prefix", "").strip()
+    logger.info("[prefix] SD prompt prefix: '%s'", sd_prompt_prefix)
+    return {"status": "ok", "prefix": sd_prompt_prefix}
+
+
+@app.get("/api/sd_prefix")
+async def get_sd_prefix():
+    return {"prefix": sd_prompt_prefix}
+
+
 @app.post("/api/paid")
 async def webhook_paid(request: Request):
     """Handle LNbits payment webhook. Memo = prompt, amount in msats."""
@@ -548,7 +571,7 @@ async def zap(data: dict):
             b64 = base64.b64encode(seed_bytes).decode()
             await client.post(f"{STREAM_URL}/api/image", json={"image_base64": b64})
         short_prompt = _simplify_prompt(prompt)
-        await client.post(f"{STREAM_URL}/api/prompt", json={"prompt": short_prompt})
+        await client.post(f"{STREAM_URL}/api/prompt", json={"prompt": _apply_prefix(short_prompt)})
         logger.info("[zap] stream prompt: '%s'", short_prompt)
 
     async def staged_feedback():
@@ -595,7 +618,7 @@ async def feed(data: dict):
 
 @app.post("/api/replay")
 async def replay(data: dict):
-    """Replay a gallery image: set it as base + its prompt."""
+    """Replay a gallery image: set it as base + its prompt with staged feedback."""
     filename = data.get("filename")
     entry = next((g for g in gallery if g["filename"] == filename), None)
     if not entry:
@@ -603,11 +626,24 @@ async def replay(data: dict):
     async with httpx.AsyncClient(timeout=15) as client:
         img_path = GALLERY_DIR / filename
         if img_path.exists():
+            # Lock-in: low feedback so image dominates
+            await client.post(f"{STREAM_URL}/api/feedback", json={"strength": 0.1})
+            await client.post(f"{STREAM_URL}/api/noise", json={"strength": 0.0})
             b64 = base64.b64encode(img_path.read_bytes()).decode()
             await client.post(f"{STREAM_URL}/api/image", json={"image_base64": b64})
-            await client.post(f"{STREAM_URL}/api/reset")
-        await client.post(f"{STREAM_URL}/api/prompt", json={"prompt": entry["prompt"]})
-    return {"status": "ok", "prompt": entry["prompt"]}
+        prompt = _apply_prefix(entry["prompt"]) if entry["prompt"] else ""
+        if prompt:
+            await client.post(f"{STREAM_URL}/api/prompt", json={"prompt": prompt})
+
+    # Ramp feedback after lock-in
+    async def ramp():
+        await asyncio.sleep(2)
+        async with httpx.AsyncClient(timeout=5) as client:
+            await client.post(f"{STREAM_URL}/api/feedback", json={"strength": 0.6})
+            await client.post(f"{STREAM_URL}/api/noise", json={"strength": 0.015})
+
+    asyncio.create_task(ramp())
+    return {"status": "ok", "prompt": entry.get("prompt", "")}
 
 
 @app.post("/api/save_frame")
@@ -664,7 +700,7 @@ async def set_drift(data: dict):
         short = f"{place} {vibe.split()[0]}"
         try:
             async with httpx.AsyncClient(timeout=5) as client:
-                await client.post(f"{STREAM_URL}/api/prompt", json={"prompt": short})
+                await client.post(f"{STREAM_URL}/api/prompt", json={"prompt": _apply_prefix(short)})
             logger.info("[drift] first prompt → '%s'", short)
         except Exception:
             pass
@@ -999,6 +1035,10 @@ pre#raw{font-size:.6rem;color:var(--d);white-space:pre-wrap;max-height:50px;over
         </div>
       </div>
     </div>
+    <div class="c"><h2>SD Style Prefix</h2>
+      <input type="text" id="sdpfx" placeholder="e.g. oil painting, neon cyberpunk, watercolor (prepended to ALL SD prompts)">
+      <div class="r"><button class="bs" onclick="setPrefix()">Set</button><button class="bs" onclick="document.getElementById('sdpfx').value='';setPrefix()">Clear</button><button class="bs" onclick="show600()">600B Logo</button></div>
+    </div>
     <div class="two-col">
       <div class="c"><h2>SD Prompt</h2>
         <input type="text" id="sdpr" placeholder="override SD prompt">
@@ -1219,6 +1259,17 @@ async function setNeg(){
   document.getElementById('zap-result').textContent='Negative set';
 }
 
+async function setPrefix(){
+  const p=gv('sdpfx');
+  await fetch('/api/sd_prefix',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({prefix:p})});
+  document.getElementById('zap-result').textContent=p?'Prefix: '+p:'Prefix cleared';
+}
+
+async function show600(){
+  localStorage.setItem('zapviz_logo','show');
+  document.getElementById('zap-result').textContent='600B logo triggered';
+}
+
 async function sdOverride(){
   const p=gv('sdpr');if(!p)return;
   await fetch(DS+'/api/prompt',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({prompt:p})});
@@ -1379,6 +1430,9 @@ async function pollPayments(){
     }
     knownZaps=d.total_zaps}catch{}}
 
+// Load prefix on startup
+fetch('/api/sd_prefix').then(r=>r.json()).then(d=>{if(d.prefix)document.getElementById('sdpfx').value=d.prefix}).catch(()=>{});
+
 setInterval(poll,2000);poll();loadGallery();
 setInterval(pollPayments,5000);pollPayments();
 setInterval(pollDocker,5000);pollDocker();
@@ -1433,7 +1487,7 @@ body:hover #hud{opacity:1}
 <div id="vignette"></div>
 <div id="flash"></div>
 <canvas id="wave" width="1920" height="720"></canvas>
-<img id="logo600" src="/test_images/default.png" style="position:fixed;bottom:16px;left:16px;width:60px;height:60px;z-index:6;opacity:0.5;border-radius:50%;transition:all 1s">
+<img id="logo600" src="/test_images/default.png" style="position:fixed;bottom:16px;left:16px;width:180px;height:180px;z-index:6;opacity:0.5;border-radius:50%;transition:all 1s">
 <div id="logo-takeover" style="position:fixed;top:0;left:0;width:100%;height:100%;z-index:20;display:none;background:#000;align-items:center;justify-content:center">
   <img src="/test_images/default.png" style="width:50vh;height:50vh;animation:logoPulse 2s ease-in-out infinite">
 </div>
@@ -1450,9 +1504,11 @@ body:hover #hud{opacity:1}
 #zap-overlay.fade{opacity:0;transition:opacity 1.5s ease-out}
 @keyframes zapIn{0%{transform:scale(1.5);opacity:0}100%{transform:scale(1);opacity:1}}
 </style>
-<div id="qr-box" style="position:fixed;bottom:16px;right:16px;z-index:6;text-align:center;opacity:0.7;transition:opacity .3s">
-  <img src="/api/qr" style="width:100px;height:100px;border-radius:8px;background:#fff;padding:4px;display:block">
-  <div style="color:rgba(247,147,26,.6);font-size:.6rem;margin-top:2px;font-family:monospace">scan to zap</div>
+<div id="qr-box" style="position:fixed;bottom:16px;right:16px;z-index:6;text-align:center;opacity:0.8;transition:opacity .3s">
+  <div style="color:#f7931a;font-size:1.2rem;font-weight:900;font-family:'Segoe UI',sans-serif;letter-spacing:2px;text-shadow:0 0 10px rgba(0,0,0,.8);margin-bottom:4px">SCAN TO PROMPT</div>
+  <img src="/api/qr" style="width:200px;height:200px;border-radius:10px;background:#fff;padding:6px;display:block;margin:0 auto">
+  <div style="color:#f7931a;font-size:1rem;font-weight:bold;font-family:monospace;margin-top:6px;text-shadow:0 0 10px rgba(0,0,0,.8)">21 SATS</div>
+  <div style="color:rgba(255,255,255,.5);font-size:.7rem;font-family:'Segoe UI',sans-serif;margin-top:2px;text-shadow:0 0 8px rgba(0,0,0,.8)">PUT SHORT PROMPT IN DESCRIPTION</div>
 </div>
 <div id="hud"><span id="info">-- FPS | Click for audio | F=fullscreen</span></div>
 <div id="prompt-display"></div>
@@ -1640,8 +1696,13 @@ setInterval(()=>{
     if(d.count&&d.count>lastZapCount){lastZapCount=d.count;showZapOverlay(d.sats,d.memo)}}catch{}
 },2000);
 
-// 600 logo takeover: every 21 min for 1 min
+// 600 logo takeover: every 21 min for 1 min, or triggered manually
 const LOGO_INTERVAL=21*60*1000,LOGO_DURATION=60*1000;
+// Listen for manual trigger from control page
+setInterval(()=>{if(localStorage.getItem('zapviz_logo')==='show'){
+  localStorage.removeItem('zapviz_logo');
+  document.getElementById('logo-takeover').classList.add('show');
+  setTimeout(()=>{document.getElementById('logo-takeover').classList.remove('show')},LOGO_DURATION)}},1000);
 function logoSchedule(){
   setTimeout(()=>{
     document.getElementById('logo-takeover').classList.add('show');
