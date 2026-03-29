@@ -4,6 +4,7 @@ import asyncio
 import base64
 import io
 import logging
+import math
 import time
 from pathlib import Path
 
@@ -51,16 +52,24 @@ DRIFT_VIBES = [
 
 
 async def feedback_drift_loop():
-    """Randomize feedback every 30 seconds between 0.1 and 0.7."""
+    """Smooth feedback drift — sine wave between min/max, updates every 3s."""
+    t = 0
     while True:
-        await asyncio.sleep(30)
+        await asyncio.sleep(3)
         if not auto_drift_enabled:
             continue
-        val = round(random.uniform(0.1, 0.7), 2)
+        t += 1
+        # Smooth sine wave: slowly oscillates between 0.15 and 0.55
+        # Two overlapping waves for organic feel
+        val = 0.35 + 0.20 * math.sin(t * 0.12) + 0.08 * math.sin(t * 0.31)
+        val = round(max(0.1, min(0.65, val)), 3)
+        # Also gently drift noise
+        noise = 0.01 + 0.008 * math.sin(t * 0.07 + 1.5)
+        noise = round(max(0.0, min(0.03, noise)), 4)
         try:
             async with httpx.AsyncClient(timeout=3) as client:
                 await client.post(f"{STREAM_URL}/api/feedback", json={"strength": val})
-            logger.info("[drift] feedback → %s", val)
+                await client.post(f"{STREAM_URL}/api/noise", json={"strength": noise})
         except Exception:
             pass
 
@@ -1472,11 +1481,11 @@ function audioLoop(){
 
   // ─── Effects (work with AND without audio, time-based fallback) ───
   const t=Date.now()/1000;
-  // Use audio values or time-based simulation
-  const bVal=audioOn?bass:0.3+Math.sin(t*0.8)*0.2;
-  const mVal=audioOn?mid:0.3+Math.sin(t*0.5)*0.15;
-  const tVal=audioOn?treble:0.2+Math.sin(t*1.2)*0.1;
-  const bBeat=audioOn?beat:Math.sin(t*2.5)>0.95;
+  // Use audio values or organic time-based simulation
+  const bVal=audioOn?bass:0.25+0.2*Math.sin(t*0.7)+0.1*Math.sin(t*1.9);
+  const mVal=audioOn?mid:0.3+0.15*Math.sin(t*0.4)+0.08*Math.sin(t*1.1);
+  const tVal=audioOn?treble:0.2+0.1*Math.sin(t*1.3)+0.05*Math.sin(t*2.7);
+  const bBeat=audioOn?beat:(Math.sin(t*2.2)+Math.sin(t*3.1))>1.7;
 
   // Pulse: scale image
   const sc=fx.pulse?(1+bVal*0.05*mix):1;
@@ -1528,25 +1537,36 @@ function audioLoop(){
       } else {
         const pts=300;
         for(let i=0;i<pts;i++){const x=i/pts*cw;
-          const y=ch/2+Math.sin(t*l.speed+i*l.freq)*ch*l.amp*Math.sin(t*0.7+i*0.02);
+          const y=ch/2
+            +Math.sin(t*l.speed+i*l.freq)*ch*l.amp*bVal*3
+            +Math.sin(t*l.speed*0.6+i*l.freq*1.7)*ch*l.amp*0.4;
           i===0?wCtx.moveTo(x,y):wCtx.lineTo(x,y)}
       }
       wCtx.stroke()});
   } else {waveCv.style.display='none'}
 
-  // ─── Auto-variation + Effect autopilot ───
+  // ─── Smooth auto-variation ───
   mix=(parseInt(localStorage.getItem('zapviz_fxmix'))||60)/100;
-  mix*=(0.85+Math.sin(t*0.3)*0.15);
+  // Organic mix modulation: slow breathing with two sine waves
+  mix*=(0.8+0.2*Math.sin(t*0.25)+0.1*Math.sin(t*0.67));
+  mix=Math.max(0.2,Math.min(1.0,mix));
 
-  // Autopilot: randomly toggle effects every 15-30s
-  if(!window._apNext)window._apNext=t+15+Math.random()*15;
+  // Autopilot: curated effect presets that cycle smoothly
+  if(!window._apNext){window._apNext=t+20;window._apPreset=0}
   if(t>window._apNext){
-    const keys=['hue','shake','bloom','flash','mirror','invert','strobe'];
-    const pick=keys[Math.floor(Math.random()*keys.length)];
-    fx[pick]=!fx[pick];
-    // Save back so control page sees it
+    // Preset combos that look good together
+    const presets=[
+      {pulse:true,bloom:true,vignette:true,wave:true,hue:false,shake:false,flash:false,strobe:false,mirror:false,invert:false},
+      {pulse:true,bloom:true,vignette:true,wave:true,hue:true,shake:false,flash:true,strobe:false,mirror:false,invert:false},
+      {pulse:true,bloom:true,vignette:true,wave:true,hue:false,shake:true,flash:true,strobe:false,mirror:false,invert:false},
+      {pulse:true,bloom:true,vignette:true,wave:false,hue:true,shake:false,flash:false,strobe:false,mirror:true,invert:false},
+      {pulse:true,bloom:true,vignette:true,wave:true,hue:true,shake:true,flash:true,strobe:false,mirror:false,invert:false},
+      {pulse:true,bloom:false,vignette:true,wave:true,hue:false,shake:false,flash:false,strobe:false,mirror:false,invert:false},
+    ];
+    window._apPreset=(window._apPreset+1)%presets.length;
+    Object.assign(fx,presets[window._apPreset]);
     localStorage.setItem('zapviz_fx',JSON.stringify(fx));
-    window._apNext=t+15+Math.random()*15;
+    window._apNext=t+20+Math.random()*20; // 20-40s per preset
   }
 
   requestAnimationFrame(audioLoop);
