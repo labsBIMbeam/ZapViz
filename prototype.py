@@ -205,7 +205,7 @@ async def lnbits_poll_loop():
                 f"{settings.lnbits_url}/api/v1/payments?limit=20",
                 headers={"X-Api-Key": settings.lnbits_api_key},
             )
-            for p in r.json()[1:]:  # skip newest
+            for p in r.json():  # mark all existing as seen
                 seen_payments.add(p.get("payment_hash", ""))
         logger.info("[lnbits] Loaded %d existing payments", len(seen_payments))
     except Exception:
@@ -579,9 +579,9 @@ async def zap(data: dict):
         await asyncio.sleep(1)
         async with httpx.AsyncClient(timeout=5) as client:
             # Lock-in: seed image dominates for 2 seconds
-            await client.post(f"{STREAM_URL}/api/feedback", json={"strength": 0.1})
+            await client.post(f"{STREAM_URL}/api/feedback", json={"strength": 0.21})
             await client.post(f"{STREAM_URL}/api/noise", json={"strength": 0.0})
-        logger.info("[zap] lock-in at 0.1")
+        logger.info("[zap] lock-in at 0.21")
         await asyncio.sleep(2)
         async with httpx.AsyncClient(timeout=5) as client:
             # Evolve: let it drift
@@ -1003,9 +1003,27 @@ pre#raw{font-size:.6rem;color:var(--d);white-space:pre-wrap;max-height:50px;over
 .pay-item .sats{color:var(--o);font-weight:bold;min-width:50px}
 .pay-item .memo{color:var(--t);flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .pay-item .time{color:var(--d);font-size:.6rem}
+.pay-item .replay{background:none;border:1px solid var(--o);color:var(--o);font-size:.55rem;padding:1px 6px;border-radius:3px;cursor:pointer;white-space:nowrap}
+.pay-item .replay:hover{background:var(--o);color:#000}
 #waveform{width:100%;height:40px;background:#111;border-radius:4px;margin-top:4px}
-.fx-row{display:flex;gap:4px;flex-wrap:wrap;margin-top:4px}
-.fx-row button{padding:4px 10px;font-size:.7rem}
+.mixer{display:flex;flex-direction:column;gap:1px;margin-top:4px}
+.mx-hdr{display:flex;align-items:center;gap:6px;margin-bottom:4px}
+.mx-hdr button{font-size:.6rem;padding:2px 8px}
+.mx-ch{display:flex;flex-direction:column;gap:1px;padding:3px 0;border-bottom:1px solid #1a1a1a}
+.mx-top{display:flex;align-items:center;gap:4px;height:20px}
+.mx-rng{display:flex;align-items:center;gap:3px;height:16px;padding-left:56px}
+.mx-rng span{font-size:.5rem;color:#555;min-width:16px}
+.mx-rng input[type=range]{flex:1;height:2px;accent-color:#666;cursor:pointer}
+.mx-tog{width:52px;padding:2px 0;font-size:.6rem;font-weight:700;text-align:center;border:1px solid #333;border-radius:3px;background:#1a1a1a;color:#666;cursor:pointer;transition:all .15s;flex-shrink:0}
+.mx-tog.on{background:var(--o);color:#000;border-color:var(--o)}
+.mx-tog:hover{border-color:var(--o)}
+.mx-sl{flex:1;height:3px;accent-color:var(--o);cursor:pointer}
+.mx-v{min-width:24px;font-size:.55rem;color:var(--d);font-family:monospace;text-align:right}
+.mx-auto{font-size:.5rem;padding:1px 6px;border:1px solid #555;border-radius:3px;background:#111;color:#555;cursor:pointer}
+.mx-auto.on{border-color:#0f0;color:#0f0;background:#0a1a0a;text-shadow:0 0 6px rgba(0,255,0,.4)}
+.cw{display:flex;flex-wrap:wrap;gap:3px;padding:3px 0 2px 0}
+.cw-dot{width:18px;height:18px;border-radius:50%;cursor:pointer;border:2px solid transparent;transition:all .15s;opacity:0.3;flex-shrink:0}
+.cw-dot.on{opacity:1;border-color:#fff;box-shadow:0 0 8px currentColor}
 </style></head><body>
 <nav>
   <a href="/">ZapViz</a>
@@ -1096,19 +1114,38 @@ pre#raw{font-size:.6rem;color:var(--d);white-space:pre-wrap;max-height:50px;over
       <div class="r"><button class="ba" id="audio-btn" onclick="toggleAudio()">Enable Audio</button></div>
       <canvas id="waveform" width="340" height="60"></canvas>
       <canvas id="spectrum" width="340" height="40" style="margin-top:2px"></canvas>
-      <div class="fx-row">
-        <button class="ba" onclick="togFx(this,'pulse')">Bass Pulse</button>
-        <button class="ba" onclick="togFx(this,'flash')">Beat Flash</button>
-        <button class="ba" onclick="togFx(this,'hue')">Color Shift</button>
-        <button class="ba" onclick="togFx(this,'shake')">Shake</button>
-        <button class="ba" onclick="togFx(this,'bloom')">Bloom</button>
-        <button class="ba" onclick="togFx(this,'wave')">Waveform</button>
-        <button class="ba" onclick="togFx(this,'vignette')">Vignette</button>
-        <button class="ba" onclick="togFx(this,'strobe')">Strobe</button>
-        <button class="ba" onclick="togFx(this,'mirror')">Mirror</button>
-        <button class="ba" onclick="togFx(this,'invert')">Invert</button>
+      <div class="mixer">
+        <div class="mx-hdr">
+          <button class="mx-auto" id="auto-mode" onclick="togAuto()">AUTO</button>
+          <span style="font-size:.55rem;color:var(--d);flex:1">Audio-reactive min/max drift</span>
+        </div>
+        <div class="mx-ch" id="mxc-pulse"><div class="mx-top"><button class="mx-tog on" id="mt-pulse" onclick="togFx(this,'pulse')">Pulse</button><input type="range" class="mx-sl" id="mp-pulse" min="0" max="100" value="50" oninput="saveFx()"><span class="mx-v" id="mv-pulse">50</span></div>
+          <div class="mx-rng"><span>min</span><input type="range" id="mn-pulse" min="0" max="100" value="10" oninput="saveFx()"><span>max</span><input type="range" id="mx-pulse" min="0" max="100" value="80" oninput="saveFx()"></div></div>
+        <div class="mx-ch" id="mxc-flash"><div class="mx-top"><button class="mx-tog on" id="mt-flash" onclick="togFx(this,'flash')">Flash</button><input type="range" class="mx-sl" id="mp-flash" min="0" max="100" value="30" oninput="saveFx()"><span class="mx-v" id="mv-flash">30</span></div>
+          <div class="mx-rng"><span>min</span><input type="range" id="mn-flash" min="0" max="100" value="5" oninput="saveFx()"><span>max</span><input type="range" id="mx-flash" min="0" max="100" value="60" oninput="saveFx()"></div></div>
+        <div class="mx-ch" id="mxc-hue"><div class="mx-top"><button class="mx-tog" id="mt-hue" onclick="togFx(this,'hue')">Hue</button><span style="font-size:.5rem;color:#555;margin-left:2px">click colors</span>
+            <button class="mx-auto" style="margin-left:auto;font-size:.45rem" onclick="toggleAllColors()">All</button>
+            <button class="mx-auto" style="font-size:.45rem" onclick="clearAllColors()">None</button></div>
+          <div class="cw" id="color-wheel"></div>
+          <div class="mx-rng"><span>speed</span><input type="range" id="hue-speed" min="1" max="20" value="5" oninput="saveFx()" style="flex:1;accent-color:var(--o)"><span class="mx-v" id="hue-speed-v">5</span></div></div>
+        <div class="mx-ch" id="mxc-shake"><div class="mx-top"><button class="mx-tog" id="mt-shake" onclick="togFx(this,'shake')">Shake</button><input type="range" class="mx-sl" id="mp-shake" min="0" max="100" value="50" oninput="saveFx()"><span class="mx-v" id="mv-shake">50</span></div>
+          <div class="mx-rng"><span>min</span><input type="range" id="mn-shake" min="0" max="100" value="0" oninput="saveFx()"><span>max</span><input type="range" id="mx-shake" min="0" max="100" value="80" oninput="saveFx()"></div></div>
+        <div class="mx-ch" id="mxc-bloom"><div class="mx-top"><button class="mx-tog on" id="mt-bloom" onclick="togFx(this,'bloom')">Bloom</button><input type="range" class="mx-sl" id="mp-bloom" min="0" max="100" value="50" oninput="saveFx()"><span class="mx-v" id="mv-bloom">50</span></div>
+          <div class="mx-rng"><span>min</span><input type="range" id="mn-bloom" min="0" max="100" value="20" oninput="saveFx()"><span>max</span><input type="range" id="mx-bloom" min="0" max="100" value="80" oninput="saveFx()"></div></div>
+        <div class="mx-ch" id="mxc-wave"><div class="mx-top"><button class="mx-tog on" id="mt-wave" onclick="togFx(this,'wave')">Wave</button><input type="range" class="mx-sl" id="mp-wave" min="0" max="100" value="60" oninput="saveFx()"><span class="mx-v" id="mv-wave">60</span></div>
+          <div class="mx-rng"><span>min</span><input type="range" id="mn-wave" min="0" max="100" value="20" oninput="saveFx()"><span>max</span><input type="range" id="mx-wave" min="0" max="100" value="90" oninput="saveFx()"></div></div>
+        <div class="mx-ch" id="mxc-vignette"><div class="mx-top"><button class="mx-tog on" id="mt-vignette" onclick="togFx(this,'vignette')">Vign</button><input type="range" class="mx-sl" id="mp-vignette" min="0" max="100" value="70" oninput="saveFx()"><span class="mx-v" id="mv-vignette">70</span></div>
+          <div class="mx-rng"><span>min</span><input type="range" id="mn-vignette" min="0" max="100" value="30" oninput="saveFx()"><span>max</span><input type="range" id="mx-vignette" min="0" max="100" value="100" oninput="saveFx()"></div></div>
+        <div class="mx-ch" id="mxc-strobe"><div class="mx-top"><button class="mx-tog" id="mt-strobe" onclick="togFx(this,'strobe')">Strobe</button><input type="range" class="mx-sl" id="mp-strobe" min="0" max="100" value="40" oninput="saveFx()"><span class="mx-v" id="mv-strobe">40</span></div>
+          <div class="mx-rng"><span>min</span><input type="range" id="mn-strobe" min="0" max="100" value="10" oninput="saveFx()"><span>max</span><input type="range" id="mx-strobe" min="0" max="100" value="60" oninput="saveFx()"></div></div>
+        <div class="mx-ch"><div class="mx-top"><button class="mx-tog" id="mt-mirror" onclick="togFx(this,'mirror')">Mirror</button><span style="font-size:.55rem;color:#555;flex:1;padding-left:4px">toggle only</span></div></div>
+        <div class="mx-ch" id="mxc-invert"><div class="mx-top"><button class="mx-tog" id="mt-invert" onclick="togFx(this,'invert')">Invert</button><input type="range" class="mx-sl" id="mp-invert" min="0" max="100" value="50" oninput="saveFx()"><span class="mx-v" id="mv-invert">50</span></div>
+          <div class="mx-rng"><span>min</span><input type="range" id="mn-invert" min="0" max="100" value="30" oninput="saveFx()"><span>max</span><input type="range" id="mx-invert" min="0" max="100" value="70" oninput="saveFx()"></div></div>
       </div>
-      <div class="sr" style="margin-top:6px"><label>FX Mix</label><input type="range" id="fxmix" min="0" max="100" value="60"><input class="v" id="fxmix-v" value="60%" style="width:60px" readonly></div>
+      <div style="display:flex;flex-direction:column;gap:3px;margin-top:6px">
+        <div class="sr"><label>Master</label><input type="range" id="fxmix" min="0" max="100" value="60" oninput="document.getElementById('fxmix-v').value=this.value+'%';saveFx()"><input class="v" id="fxmix-v" value="60%" style="width:60px" readonly></div>
+        <div class="sr"><label>AP Speed</label><input type="range" id="ap-speed" min="5" max="60" value="25" oninput="document.getElementById('ap-speed-v').value=this.value+'s';saveFx()"><input class="v" id="ap-speed-v" value="25s" style="width:60px" readonly></div>
+      </div>
     </div>
     <div id="cur-prompt"></div>
     <div class="c"><h2>Beamer Output</h2>
@@ -1192,10 +1229,68 @@ function updateAudio(){
 }
 
 // ─── FX state (shared with fullscreen via localStorage) ───
-const fx={pulse:false,flash:false,hue:false,shake:false,bloom:false,wave:false,vignette:false,strobe:false,mirror:false,invert:false};
+const fx={pulse:true,flash:true,hue:false,shake:false,bloom:true,wave:true,vignette:true,strobe:false,mirror:false,invert:false};
+const fxp={pulse:50,flash:30,hue:360,shake:50,bloom:50,wave:60,vignette:70,strobe:40,invert:50};
+const fxMin={pulse:10,flash:5,hue:0,shake:0,bloom:20,wave:20,vignette:30,strobe:10,invert:30};
+const fxMax={pulse:80,flash:60,hue:360,shake:80,bloom:80,wave:90,vignette:100,strobe:60,invert:70};
+let autoMode=false;
+const fxKeys=['pulse','flash','hue','shake','bloom','wave','vignette','strobe','invert'];
+
+// Color wheel: 16 hues, toggle on/off
+const HUE_COUNT=16;
+const activeHues=new Array(HUE_COUNT).fill(false);
+function buildColorWheel(){
+  const cw=document.getElementById('color-wheel');cw.innerHTML='';
+  for(let i=0;i<HUE_COUNT;i++){
+    const h=Math.round(i*360/HUE_COUNT);
+    const dot=document.createElement('div');dot.className='cw-dot';
+    dot.style.background='hsl('+h+',80%,50%)';dot.style.color='hsl('+h+',80%,50%)';
+    dot.dataset.idx=i;
+    if(activeHues[i])dot.classList.add('on');
+    dot.onclick=()=>{activeHues[i]=!activeHues[i];dot.classList.toggle('on');saveFx()};
+    cw.appendChild(dot);
+  }
+}
+function toggleAllColors(){const any=activeHues.some(v=>v);activeHues.fill(!any);refreshDots();saveFx()}
+function clearAllColors(){activeHues.fill(false);refreshDots();saveFx()}
+function refreshDots(){document.querySelectorAll('.cw-dot').forEach((d,i)=>{d.classList.toggle('on',activeHues[i])})}
 function togFx(btn,name){fx[name]=!fx[name];btn.classList.toggle('on');saveFx()}
-function saveFx(){localStorage.setItem('zapviz_fx',JSON.stringify(fx));localStorage.setItem('zapviz_fxmix',document.getElementById('fxmix').value)}
-document.getElementById('fxmix').addEventListener('input',()=>{document.getElementById('fxmix-v').value=document.getElementById('fxmix').value+'%';saveFx()});
+function togAuto(){autoMode=!autoMode;document.getElementById('auto-mode').classList.toggle('on');saveFx()}
+function saveFx(){
+  fxKeys.forEach(k=>{
+    const sl=document.getElementById('mp-'+k);if(sl){fxp[k]=parseInt(sl.value);const vEl=document.getElementById('mv-'+k);if(vEl)vEl.textContent=sl.value}
+    const mn=document.getElementById('mn-'+k);if(mn)fxMin[k]=parseInt(mn.value);
+    const mx=document.getElementById('mx-'+k);if(mx)fxMax[k]=parseInt(mx.value);
+  });
+  localStorage.setItem('zapviz_fx',JSON.stringify(fx));
+  localStorage.setItem('zapviz_fxp',JSON.stringify(fxp));
+  localStorage.setItem('zapviz_fxmin',JSON.stringify(fxMin));
+  localStorage.setItem('zapviz_fxmax',JSON.stringify(fxMax));
+  localStorage.setItem('zapviz_fxmix',document.getElementById('fxmix').value);
+  localStorage.setItem('zapviz_auto',autoMode?'1':'0');
+  localStorage.setItem('zapviz_apspeed',document.getElementById('ap-speed').value);
+  localStorage.setItem('zapviz_hues',JSON.stringify(activeHues));
+  const hSpd=document.getElementById('hue-speed');
+  if(hSpd){localStorage.setItem('zapviz_huespeed',hSpd.value);const v=document.getElementById('hue-speed-v');if(v)v.textContent=hSpd.value}
+}
+// Restore saved state on load
+try{const sf=JSON.parse(localStorage.getItem('zapviz_fx'));if(sf)Object.assign(fx,sf)}catch{}
+try{const sp=JSON.parse(localStorage.getItem('zapviz_fxp'));if(sp)Object.assign(fxp,sp)}catch{}
+try{const sn=JSON.parse(localStorage.getItem('zapviz_fxmin'));if(sn)Object.assign(fxMin,sn)}catch{}
+try{const sx=JSON.parse(localStorage.getItem('zapviz_fxmax'));if(sx)Object.assign(fxMax,sx)}catch{}
+autoMode=localStorage.getItem('zapviz_auto')==='1';
+if(autoMode)document.getElementById('auto-mode').classList.add('on');
+Object.keys(fx).forEach(k=>{const btn=document.getElementById('mt-'+k);if(btn){if(fx[k])btn.classList.add('on');else btn.classList.remove('on')}});
+fxKeys.forEach(k=>{
+  const sl=document.getElementById('mp-'+k);if(sl){sl.value=fxp[k];const vEl=document.getElementById('mv-'+k);if(vEl)vEl.textContent=fxp[k]}
+  const mn=document.getElementById('mn-'+k);if(mn)mn.value=fxMin[k];
+  const mx=document.getElementById('mx-'+k);if(mx)mx.value=fxMax[k];
+});
+{const m=localStorage.getItem('zapviz_fxmix');if(m){document.getElementById('fxmix').value=m;document.getElementById('fxmix-v').value=m+'%'}}
+{const s=localStorage.getItem('zapviz_apspeed');if(s){document.getElementById('ap-speed').value=s;document.getElementById('ap-speed-v').value=s+'s'}}
+try{const sh=JSON.parse(localStorage.getItem('zapviz_hues'));if(sh&&sh.length===HUE_COUNT)sh.forEach((v,i)=>{activeHues[i]=v})}catch{}
+{const hs=localStorage.getItem('zapviz_huespeed');if(hs){document.getElementById('hue-speed').value=hs;document.getElementById('hue-speed-v').textContent=hs}}
+buildColorWheel();
 
 // Audio viz loop (lightweight, no canvas frame rendering)
 function vizLoop(){updateAudio();requestAnimationFrame(vizLoop)}
@@ -1410,6 +1505,10 @@ function openBeamer(w,h){
   if(win)setTimeout(()=>{try{win.document.documentElement.requestFullscreen()}catch{}},1000);
 }
 
+async function replayPayment(prompt,sats){
+  try{const r=await fetch('/api/zap',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({prompt,sats})});
+    const d=await r.json();document.getElementById('zap-result').textContent=d.status==='ok'?'Replayed: '+prompt:'Replay failed'}catch(e){document.getElementById('zap-result').textContent='Replay error'}}
+
 let knownZaps=0;
 async function pollPayments(){
   try{const r=await fetch('/api/payments');const d=await r.json();
@@ -1421,7 +1520,9 @@ async function pollPayments(){
       const s=document.createElement('span');s.className='sats';s.textContent=p.sats+' sats';
       const m=document.createElement('span');m.className='memo';m.textContent=p.prompt;
       const t=document.createElement('span');t.className='time';t.textContent=ago<1?'now':ago+'m ago';
-      div.appendChild(s);div.appendChild(m);div.appendChild(t);
+      const btn=document.createElement('button');btn.className='replay';btn.textContent='\u25B6';
+      btn.onclick=()=>replayPayment(p.prompt,p.sats);
+      div.appendChild(s);div.appendChild(m);div.appendChild(t);div.appendChild(btn);
       feed.appendChild(div)});
     // Notify fullscreen of new zaps via localStorage
     if(d.total_zaps>knownZaps&&knownZaps>0){
@@ -1493,20 +1594,37 @@ body:hover #hud{opacity:1}
 </div>
 <style>#logo-takeover{display:none}#logo-takeover.show{display:flex}
 @keyframes logoPulse{0%,100%{transform:scale(1);opacity:0.9}50%{transform:scale(1.05);opacity:1}}</style>
+<!-- Zap overlay: lightning bolt + text -->
 <div id="zap-overlay" style="position:fixed;top:0;left:0;width:100%;height:100%;z-index:15;pointer-events:none;display:none;align-items:center;justify-content:center;flex-direction:column">
-  <div style="font-size:20vh;line-height:1;text-shadow:0 0 80px rgba(247,147,26,0.8),0 0 160px rgba(247,147,26,0.4)">&#9889;</div>
-  <div id="zap-text" style="font-family:'Segoe UI',sans-serif;font-size:5vh;font-weight:900;color:#f7931a;text-shadow:0 0 40px rgba(247,147,26,0.6);letter-spacing:4px;margin-top:-2vh">ZAP!</div>
-  <div id="zap-memo" style="font-family:'Segoe UI',sans-serif;font-size:2.5vh;color:rgba(255,255,255,0.8);margin-top:1vh;text-shadow:0 0 20px rgba(0,0,0,0.8)"></div>
-  <div id="zap-sats" style="font-family:monospace;font-size:3vh;color:var(--o);margin-top:0.5vh">21 sats</div>
+  <svg id="zap-bolt" viewBox="0 0 200 800" style="position:absolute;top:-5%;left:50%;transform:translateX(-50%);width:30vw;height:110vh;z-index:0;opacity:0">
+    <path d="M100,0 L85,280 L130,300 L60,550 L120,560 L40,800" fill="none" stroke="#f7931a" stroke-width="4" stroke-linecap="round"
+      style="filter:drop-shadow(0 0 20px #f7931a) drop-shadow(0 0 60px rgba(247,147,26,0.5))"
+      stroke-dasharray="2000" stroke-dashoffset="2000"/>
+    <path d="M100,0 L85,280 L130,300 L60,550 L120,560 L40,800" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round"
+      stroke-dasharray="2000" stroke-dashoffset="2000" style="filter:drop-shadow(0 0 8px #fff)"/>
+  </svg>
+  <div id="zap-text" style="font-family:'Segoe UI',sans-serif;font-size:12vh;font-weight:900;color:#f7931a;letter-spacing:8px;z-index:1;opacity:0;
+    text-shadow:0 0 40px rgba(247,147,26,0.8),0 0 80px rgba(247,147,26,0.4),0 0 120px rgba(247,147,26,0.2)">ZAP</div>
+  <div id="zap-sats" style="font-family:monospace;font-size:4vh;color:#fff;z-index:1;opacity:0;margin-top:1vh;
+    text-shadow:0 0 20px rgba(247,147,26,0.6)"></div>
+  <div id="zap-memo" style="font-family:'Segoe UI',sans-serif;font-size:2.2vh;color:rgba(255,255,255,0.7);z-index:1;opacity:0;margin-top:2vh;
+    text-shadow:0 0 15px rgba(0,0,0,0.9);max-width:70vw;text-align:center;letter-spacing:1px"></div>
 </div>
 <style>
-#zap-overlay.show{display:flex;animation:zapIn 0.15s ease-out}
-#zap-overlay.fade{opacity:0;transition:opacity 1.5s ease-out}
-@keyframes zapIn{0%{transform:scale(1.5);opacity:0}100%{transform:scale(1);opacity:1}}
+@keyframes boltStrike{0%{stroke-dashoffset:2000}100%{stroke-dashoffset:0}}
+@keyframes boltGlow{0%{opacity:1;filter:drop-shadow(0 0 30px #f7931a) drop-shadow(0 0 80px rgba(247,147,26,0.6))}
+  50%{opacity:0.6;filter:drop-shadow(0 0 15px #f7931a)}100%{opacity:0}}
+@keyframes textSlam{0%{transform:scale(3);opacity:0}60%{transform:scale(0.9);opacity:1}80%{transform:scale(1.05)}100%{transform:scale(1);opacity:1}}
+@keyframes textGlow{0%,100%{text-shadow:0 0 40px rgba(247,147,26,0.8),0 0 80px rgba(247,147,26,0.4)}
+  50%{text-shadow:0 0 60px rgba(247,147,26,1),0 0 120px rgba(247,147,26,0.6),0 0 200px rgba(247,147,26,0.3)}}
+@keyframes satsPop{0%{transform:scale(0);opacity:0}70%{transform:scale(1.2)}100%{transform:scale(1);opacity:1}}
+@keyframes memoType{from{width:0}to{width:100%}}
+@keyframes fadeUp{0%{opacity:1;transform:translateY(0)}100%{opacity:0;transform:translateY(-20px)}}
+@keyframes imgPunch{0%{transform:translate(-50%,-50%) scale(1)}15%{transform:translate(-50%,-50%) scale(1.08)}30%{transform:translate(-50%,-50%) scale(0.97)}50%{transform:translate(-50%,-50%) scale(1.02)}100%{transform:translate(-50%,-50%) scale(1)}}
 </style>
 <div id="qr-box" style="position:fixed;bottom:16px;right:16px;z-index:6;text-align:center;opacity:0.8;transition:opacity .3s">
   <div style="color:#f7931a;font-size:1.2rem;font-weight:900;font-family:'Segoe UI',sans-serif;letter-spacing:2px;text-shadow:0 0 10px rgba(0,0,0,.8);margin-bottom:4px">SCAN TO PROMPT</div>
-  <img src="/api/qr" style="width:200px;height:200px;border-radius:10px;background:#fff;padding:6px;display:block;margin:0 auto">
+  <img src="/api/qr" style="width:180px;height:180px;border-radius:10px;background:#fff;padding:6px;display:block;margin:0 auto">
   <div style="color:#f7931a;font-size:1rem;font-weight:bold;font-family:monospace;margin-top:6px;text-shadow:0 0 10px rgba(0,0,0,.8)">21 SATS</div>
   <div style="color:rgba(255,255,255,.5);font-size:.7rem;font-family:'Segoe UI',sans-serif;margin-top:2px;text-shadow:0 0 8px rgba(0,0,0,.8)">PUT SHORT PROMPT IN DESCRIPTION</div>
 </div>
@@ -1527,13 +1645,45 @@ let bass=0,mid=0,treble=0,beat=false,lastBass=0;
 // FX from control page
 let fx;try{fx=JSON.parse(localStorage.getItem('zapviz_fx'))}catch{}
 if(!fx)fx={pulse:true,flash:true,hue:true,shake:true,bloom:true,wave:true,vignette:true,strobe:false,mirror:false,invert:false};
+let fxp;try{fxp=JSON.parse(localStorage.getItem('zapviz_fxp'))}catch{}
+if(!fxp)fxp={pulse:50,flash:30,hue:360,shake:50,bloom:50,wave:60,vignette:70,strobe:40,invert:50};
+let fxMin;try{fxMin=JSON.parse(localStorage.getItem('zapviz_fxmin'))}catch{}
+if(!fxMin)fxMin={pulse:10,flash:5,hue:0,shake:0,bloom:20,wave:20,vignette:30,strobe:10,invert:30};
+let fxMax;try{fxMax=JSON.parse(localStorage.getItem('zapviz_fxmax'))}catch{}
+if(!fxMax)fxMax={pulse:80,flash:60,hue:360,shake:80,bloom:80,wave:90,vignette:100,strobe:60,invert:70};
+let autoMode=localStorage.getItem('zapviz_auto')==='1';
+let apSpeed=parseInt(localStorage.getItem('zapviz_apspeed'))||25;
+let activeHues=new Array(16).fill(false);
+let hueSpeed=5;
 let mix=(parseInt(localStorage.getItem('zapviz_fxmix'))||60)/100;
 setInterval(()=>{try{const f=JSON.parse(localStorage.getItem('zapviz_fx'));if(f)Object.assign(fx,f);
+  const p=JSON.parse(localStorage.getItem('zapviz_fxp'));if(p)Object.assign(fxp,p);
+  const mn=JSON.parse(localStorage.getItem('zapviz_fxmin'));if(mn)Object.assign(fxMin,mn);
+  const mx=JSON.parse(localStorage.getItem('zapviz_fxmax'));if(mx)Object.assign(fxMax,mx);
+  autoMode=localStorage.getItem('zapviz_auto')==='1';
+  apSpeed=parseInt(localStorage.getItem('zapviz_apspeed'))||25;
+  try{const ah=JSON.parse(localStorage.getItem('zapviz_hues'));if(ah&&ah.length===16)activeHues=ah}catch{}
+  hueSpeed=parseInt(localStorage.getItem('zapviz_huespeed'))||5;
   mix=(parseInt(localStorage.getItem('zapviz_fxmix'))||60)/100}catch{}},1000);
+
+// Auto-mode: compute current value for a param by drifting between min/max using audio + time
+// Each param gets a unique phase offset so they don't all move in sync
+const _autoPhase={pulse:0,flash:1.1,hue:2.3,shake:3.7,bloom:4.9,wave:5.3,vignette:0.7,strobe:6.1,invert:1.9};
+function autoVal(key,audioLevel,t){
+  if(!autoMode)return fxp[key];
+  const mn=fxMin[key],mx=fxMax[key];
+  const ph=_autoPhase[key]||0;
+  // Blend audio reactivity with slow organic drift
+  const drift=0.5+0.5*Math.sin(t*0.3+ph)+0.2*Math.sin(t*0.7+ph*2);
+  const audio=audioLevel; // 0-1
+  const blend=Math.max(0,Math.min(1,drift*0.6+audio*0.4));
+  return mn+(mx-mn)*blend;
+}
 
 // Apply FX toggles to CSS
 setInterval(()=>{
-  document.getElementById('vignette').style.display=fx.vignette?'block':'none';
+  const vig=document.getElementById('vignette');const _vt=Date.now()/1000;
+  if(fx.vignette){vig.style.display='block';vig.style.opacity=autoVal('vignette',0.5,_vt)/100}else{vig.style.display='none'}
   // Mirror via CSS
   main.style.transform=fx.mirror?'translate(-50%,-50%) scaleX(-1)':'translate(-50%,-50%)';
 },500);
@@ -1570,31 +1720,59 @@ function audioLoop(){
   const tVal=audioOn?treble:0.2+0.1*Math.sin(t*1.3)+0.05*Math.sin(t*2.7);
   const bBeat=audioOn?beat:(Math.sin(t*2.2)+Math.sin(t*3.1))>1.7;
 
-  // Pulse: scale image
-  const sc=fx.pulse?(1+bVal*0.05*mix):1;
+  // Auto-mode resolves current values per-param
+  const _p=autoVal('pulse',bVal,t);
+  const _fl=autoVal('flash',bVal,t);
+  // Hue: cycle through active colors from wheel
+  const _activeIdxs=[];for(let i=0;i<16;i++)if(activeHues[i])_activeIdxs.push(i);
+  let _hu=0;
+  if(_activeIdxs.length>0){
+    // Smooth cycling: speed slider controls how fast we move through active colors
+    // Audio mid adds reactivity to the cycle position
+    const cyclePos=(t*hueSpeed*0.1+mVal*2)%_activeIdxs.length;
+    const idxA=Math.floor(cyclePos)%_activeIdxs.length;
+    const idxB=(idxA+1)%_activeIdxs.length;
+    const blend=cyclePos-Math.floor(cyclePos);
+    const hA=_activeIdxs[idxA]*360/16;
+    const hB=_activeIdxs[idxB]*360/16;
+    // Shortest path interpolation around the wheel
+    let diff=hB-hA;if(diff>180)diff-=360;if(diff<-180)diff+=360;
+    _hu=hA+diff*blend;if(_hu<0)_hu+=360;
+  }
+  const _sh=autoVal('shake',bVal,t);
+  const _bl=autoVal('bloom',tVal,t);
+  const _st=autoVal('strobe',bVal,t);
+  const _inv=autoVal('invert',bVal,t);
+
+  // Pulse: scale image — 0-100 maps to 0-0.10 scale add
+  const pAmt=_p/1000;
+  const sc=fx.pulse?(1+bVal*pAmt*mix):1;
   const tx=fx.mirror?'scaleX(-1)':'';
   main.style.transform='translate(-50%,-50%) scale('+sc+') '+tx;
 
-  // Shake: jitter position
+  // Shake: jitter position — 0-100 maps to 0-24 px
   if(fx.shake&&bVal>0.25){
-    const dx=Math.round((Math.random()-0.5)*bVal*12*mix);
-    const dy=Math.round((Math.random()-0.5)*bVal*10*mix);
+    const shAmt=_sh/100*24;
+    const dx=Math.round((Math.random()-0.5)*bVal*shAmt*mix);
+    const dy=Math.round((Math.random()-0.5)*bVal*(shAmt*0.8)*mix);
     main.style.left='calc(50% + '+dx+'px)';main.style.top='calc(50% + '+dy+'px)';
   } else {main.style.left='50%';main.style.top='50%'}
 
-  // Beat flash
-  if(fx.flash&&bBeat){flash.style.background='rgba(247,147,26,'+0.15*mix+')';
+  // Beat flash — 0-100 maps to 0-0.4 opacity
+  if(fx.flash&&bBeat){const flOp=_fl/250*mix;
+    flash.style.background='rgba(247,147,26,'+flOp+')';
     setTimeout(()=>{flash.style.background='transparent'},80)}
 
-  // Strobe
-  if(fx.strobe&&bBeat){flash.style.background='rgba(255,255,255,'+0.25*mix+')';
+  // Strobe — 0-100 maps to 0-0.5 opacity
+  if(fx.strobe&&bBeat){const stOp=_st/200*mix;
+    flash.style.background='rgba(255,255,255,'+stOp+')';
     setTimeout(()=>{flash.style.background='transparent'},50)}
 
   // Color shift via CSS filter
   let filters=[];
-  if(fx.hue)filters.push('hue-rotate('+(mVal*360*mix)+'deg)');
-  if(fx.bloom)filters.push('brightness('+(1+tVal*0.3*mix)+')');
-  if(fx.invert&&bVal>0.5)filters.push('invert(1)');
+  if(fx.hue&&_activeIdxs.length>0)filters.push('hue-rotate('+_hu+'deg)');
+  if(fx.bloom){const blAmt=_bl/100*0.6;filters.push('brightness('+(1+tVal*blAmt*mix)+')')}
+  if(fx.invert){const invThr=_inv/100;if(bVal>invThr)filters.push('invert(1)')}
   main.style.filter=filters.length?filters.join(' '):'none';
 
   // Ambilight glow intensity
@@ -1606,10 +1784,11 @@ function audioLoop(){
     waveCv.style.display='block';
     wCtx.clearRect(0,0,cw,ch);
     // Multiple layered waves for depth
+    const wAmp=autoVal('wave',bVal,t)/100;  // 0-1 wave amplitude scale
     const layers=[
-      {color:'rgba(247,147,26,'+0.4*mix+')',width:3,speed:3,amp:0.35,freq:0.08},
-      {color:'rgba(247,100,0,'+0.2*mix+')',width:2,speed:2,amp:0.25,freq:0.12},
-      {color:'rgba(255,200,50,'+0.15*mix+')',width:1,speed:4.5,amp:0.15,freq:0.05},
+      {color:'rgba(247,147,26,'+0.4*mix*wAmp+')',width:3,speed:3,amp:0.35*wAmp,freq:0.08},
+      {color:'rgba(247,100,0,'+0.2*mix*wAmp+')',width:2,speed:2,amp:0.25*wAmp,freq:0.12},
+      {color:'rgba(255,200,50,'+0.15*mix*wAmp+')',width:1,speed:4.5,amp:0.15*wAmp,freq:0.05},
     ];
     layers.forEach(l=>{
       wCtx.strokeStyle=l.color;wCtx.lineWidth=l.width;wCtx.beginPath();
@@ -1634,10 +1813,9 @@ function audioLoop(){
   mix*=(0.8+0.2*Math.sin(t*0.25)+0.1*Math.sin(t*0.67));
   mix=Math.max(0.2,Math.min(1.0,mix));
 
-  // Autopilot: curated effect presets that cycle smoothly
-  if(!window._apNext){window._apNext=t+20;window._apPreset=0}
+  // Autopilot: curated effect presets that cycle at configurable speed
+  if(!window._apNext){window._apNext=t+apSpeed;window._apPreset=0}
   if(t>window._apNext){
-    // Preset combos that look good together
     const presets=[
       {pulse:true,bloom:true,vignette:true,wave:true,hue:false,shake:false,flash:false,strobe:false,mirror:false,invert:false},
       {pulse:true,bloom:true,vignette:true,wave:true,hue:true,shake:false,flash:true,strobe:false,mirror:false,invert:false},
@@ -1649,7 +1827,8 @@ function audioLoop(){
     window._apPreset=(window._apPreset+1)%presets.length;
     Object.assign(fx,presets[window._apPreset]);
     localStorage.setItem('zapviz_fx',JSON.stringify(fx));
-    window._apNext=t+20+Math.random()*20; // 20-40s per preset
+    // Speed slider controls base interval, add some randomness (±30%)
+    window._apNext=t+apSpeed*(0.7+Math.random()*0.6);
   }
 
   requestAnimationFrame(audioLoop);
@@ -1675,18 +1854,72 @@ document.addEventListener('keydown',e=>{
 });
 document.addEventListener('click',()=>{if(!audioOn)startAudio()},{once:true});
 
-// Zap overlay
+// Zap overlay — multi-stage lightning effect
 function showZapOverlay(sats,memo){
   const ov=document.getElementById('zap-overlay');
-  document.getElementById('zap-memo').textContent=memo||'';
-  document.getElementById('zap-sats').textContent=sats+' sats';
-  ov.classList.remove('fade');ov.classList.add('show');
-  // White flash on background
-  flash.style.background='rgba(247,147,26,0.25)';
-  setTimeout(()=>{flash.style.background='transparent'},200);
-  // Fade out after 3s
-  setTimeout(()=>{ov.classList.add('fade')},3000);
-  setTimeout(()=>{ov.classList.remove('show','fade')},4500);
+  const bolt=document.getElementById('zap-bolt');
+  const txt=document.getElementById('zap-text');
+  const satEl=document.getElementById('zap-sats');
+  const memoEl=document.getElementById('zap-memo');
+
+  // Reset
+  ov.style.display='flex';
+  bolt.style.opacity='0';txt.style.opacity='0';satEl.style.opacity='0';memoEl.style.opacity='0';
+  const paths=bolt.querySelectorAll('path');
+  paths.forEach(p=>{p.style.animation='none';p.getBoundingClientRect();p.style.animation=''});
+
+  // Stage 1: White flash (0ms) — instant impact
+  flash.style.transition='none';
+  flash.style.background='rgba(255,255,255,0.7)';
+  setTimeout(()=>{flash.style.transition='background 0.3s ease-out';flash.style.background='rgba(247,147,26,0.3)'},80);
+  setTimeout(()=>{flash.style.background='transparent'},400);
+
+  // Stage 2: Lightning bolt strikes down (50ms)
+  setTimeout(()=>{
+    bolt.style.opacity='1';
+    paths.forEach(p=>{p.style.animation='boltStrike 0.25s ease-out forwards'});
+    setTimeout(()=>{bolt.style.animation='boltGlow 1.5s ease-out forwards'},250);
+  },50);
+
+  // Stage 3: Image punch (100ms)
+  setTimeout(()=>{main.style.animation='imgPunch 0.5s ease-out'},100);
+
+  // Stage 4: ZAP text slams in (200ms)
+  setTimeout(()=>{txt.style.animation='textSlam 0.4s ease-out forwards';
+    txt.style.opacity='1';txt.style.animation+='';
+    // Pulsing glow while visible
+    setTimeout(()=>{txt.style.animation='textGlow 1s ease-in-out infinite'},400);
+  },200);
+
+  // Stage 5: Sats counter pops (500ms)
+  setTimeout(()=>{
+    satEl.style.opacity='1';satEl.style.animation='satsPop 0.3s ease-out';
+    // Animated count-up
+    let cur=0;const target=sats;const step=Math.max(1,Math.floor(target/20));
+    const counter=setInterval(()=>{cur=Math.min(cur+step,target);
+      satEl.textContent=cur.toLocaleString()+' sats';if(cur>=target)clearInterval(counter)},30);
+  },500);
+
+  // Stage 6: Memo text fades in (800ms)
+  setTimeout(()=>{if(memo){memoEl.textContent='"'+memo+'"';memoEl.style.opacity='1';memoEl.style.transition='opacity 0.8s'}},800);
+
+  // Stage 7: Second flash ripple (300ms) — aftershock
+  setTimeout(()=>{flash.style.transition='none';flash.style.background='rgba(247,147,26,0.15)';
+    setTimeout(()=>{flash.style.transition='background 0.4s';flash.style.background='transparent'},60)},300);
+
+  // Fade everything out (3.5s)
+  setTimeout(()=>{
+    ov.style.transition='opacity 1.5s ease-out';ov.style.opacity='0';
+  },3500);
+  // Cleanup (5s)
+  setTimeout(()=>{
+    ov.style.display='none';ov.style.opacity='1';ov.style.transition='';
+    bolt.style.opacity='0';bolt.style.animation='';
+    txt.style.animation='';txt.style.opacity='0';
+    satEl.style.animation='';satEl.style.opacity='0';
+    memoEl.style.opacity='0';memoEl.style.transition='';
+    main.style.animation='';
+  },5000);
 }
 
 // Poll for new zaps (check via localStorage from control page)
