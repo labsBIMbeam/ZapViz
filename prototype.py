@@ -5,15 +5,18 @@ import base64
 import io
 import json
 import logging
-import math
+import os
+import random
+import sys
 import time
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 import httpx
 import uvicorn
 from fastapi import FastAPI, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from config import settings
@@ -29,13 +32,9 @@ GALLERY_DIR = Path(__file__).parent / "gallery"
 GALLERY_DIR.mkdir(exist_ok=True)
 LOGO_IMAGE = "default.png"  # 600B logo
 
-import random
-from contextlib import asynccontextmanager
-
-
-auto_drift_enabled = False  # UI handles feedback randomize now
 sd_prompt_prefix = ""  # Manual style prefix, prepended to ALL SD prompts
-
+prompt_drift_enabled = False
+prompt_drift_interval = 30  # seconds
 
 DRIFT_PLACES = [
     "rooftop", "beach", "jungle", "warehouse", "castle", "spaceship",
@@ -51,30 +50,6 @@ DRIFT_VIBES = [
     "euphoria", "tropical heat", "crystal glow", "smoke machine",
 ]
 
-
-async def feedback_drift_loop():
-    """Smooth feedback drift — sine wave between min/max, updates every 3s."""
-    t = 0
-    while True:
-        await asyncio.sleep(3)
-        if not auto_drift_enabled:
-            continue
-        t += 1
-        # Smooth sine wave: slowly oscillates between 0.15 and 0.55
-        # Two overlapping waves for organic feel
-        val = 0.35 + 0.20 * math.sin(t * 0.12) + 0.08 * math.sin(t * 0.31)
-        val = round(max(0.1, min(0.65, val)), 3)
-        # Also gently drift noise
-        noise = 0.01 + 0.008 * math.sin(t * 0.07 + 1.5)
-        noise = round(max(0.0, min(0.03, noise)), 4)
-        try:
-            async with httpx.AsyncClient(timeout=3) as client:
-                await client.post(f"{STREAM_URL}/api/feedback", json={"strength": val})
-                await client.post(f"{STREAM_URL}/api/noise", json={"strength": noise})
-        except Exception:
-            pass
-
-
 DRIFT_SYSTEM = """Generate a 4-word party visual prompt. Rules:
 1. Exactly 4 words
 2. One word MUST be a place/location
@@ -87,11 +62,10 @@ Example: "neon rooftop bass drop", "underwater rave crystal glow", "jungle templ
 async def prompt_drift_loop():
     """Generate a 4-word party SD prompt via LLM on interval."""
     while True:
-        await asyncio.sleep(30)
-        if not auto_drift_enabled:
+        await asyncio.sleep(prompt_drift_interval)
+        if not prompt_drift_enabled:
             continue
         try:
-            # Try LLM first
             place = random.choice(DRIFT_PLACES)
             vibe = random.choice(DRIFT_VIBES)
             seed_text = f"{place} {vibe}"
@@ -132,11 +106,9 @@ async def prompt_drift_loop():
                 except Exception:
                     pass
 
-            # Fallback: just combine place + vibe
             if not result or len(result.split()) > 6:
-                result = f"{place} {vibe.split()[0]} {random.choice(['glow','pulse','wave','heat'])}"
+                result = f"{place} {vibe.split()[0]} {random.choice(['glow', 'pulse', 'wave', 'heat'])}"
 
-            # Keep max 5 words
             short = " ".join(result.split()[:5])
             async with httpx.AsyncClient(timeout=5) as client:
                 await client.post(f"{STREAM_URL}/api/prompt", json={"prompt": _apply_prefix(short)})
@@ -219,13 +191,11 @@ async def lnbits_poll_loop():
 
 @asynccontextmanager
 async def lifespan(app):
-    t1 = asyncio.create_task(feedback_drift_loop())
+    t1 = asyncio.create_task(lnbits_poll_loop())
     t2 = asyncio.create_task(prompt_drift_loop())
-    t3 = asyncio.create_task(lnbits_poll_loop())
     yield
     t1.cancel()
     t2.cancel()
-    t3.cancel()
 
 
 app = FastAPI(title="ZapViz", lifespan=lifespan)
@@ -239,20 +209,17 @@ logo_interval = 1260  # seconds (21 min) — matches fullscreen JS LOGO_INTERVAL
 logo_duration = 60    # seconds — matches fullscreen JS LOGO_DURATION
 last_logo_time = time.time()
 logo_active = False
+active_gallery_filename: str | None = None
 
-PROMPT_SYSTEM = """You are a visual prompt engineer for real-time AI art streaming. Your job:
+PROMPT_STYLE_FILE = Path(__file__).parent / "prompt_style.txt"
+content_filter_enabled = False
+
+PROMPT_BASE = """You are a visual prompt engineer for real-time AI art streaming. Your job:
 1. Take the user's raw input and transform it into a vivid scene description
 2. Keep it between 15-25 words — focused and clear
 3. Always include: subject, composition, lighting, color palette, mood
-4. STYLE RULES — aim for realistic comic art (think graphic novels, concept art):
-   - Realistic proportions and lighting, but with clean smooth rendering
-   - Bold vivid colors, strong contrast, clear subjects
-   - Simple clean backgrounds — avoid busy clutter
-   - NO fine textures, NO tiny details, NO photographic grain
-   - Think: movie concept art, high-quality comic book panels, anime film stills
-5. Filter out anything inappropriate or harmful — replace with something creative
-6. Output ONLY the transformed prompt, nothing else. No explanation, no thinking.
-7. Never include text/words/letters/numbers in the scene — only visual elements
+4. Output ONLY the transformed prompt, nothing else. No explanation, no thinking.
+5. Never include text/words/letters/numbers in the scene — only visual elements
 
 Examples:
 Input: "bitcoin to the moon" → Output: "golden bitcoin rocket soaring through cosmic nebula, bold orange fire trail, dramatic lighting, digital comic art style"
@@ -260,6 +227,34 @@ Input: "my cat" → Output: "majestic cat portrait with vivid amber eyes, smooth
 Input: "party" → Output: "people dancing under neon lights, electric blue and magenta, dark club background, cinematic comic style"
 Input: "nature" → Output: "ancient forest with golden sunbeams through canopy, lush green, misty atmosphere, concept art style"
 """
+
+
+DEFAULT_STYLE = """Aim for realistic comic art (think graphic novels, concept art):
+- Realistic proportions and lighting, but with clean smooth rendering
+- Bold vivid colors, strong contrast, clear subjects
+- Simple clean backgrounds — avoid busy clutter
+- NO fine textures, NO tiny details, NO photographic grain
+- Think: movie concept art, high-quality comic book panels, anime film stills"""
+
+
+def _load_style_rules() -> str:
+    """Load editable style rules from text file."""
+    try:
+        text = PROMPT_STYLE_FILE.read_text(encoding="utf-8").strip()
+        return text if text else DEFAULT_STYLE
+    except FileNotFoundError:
+        return DEFAULT_STYLE
+
+
+def _get_prompt_system() -> str:
+    """Build full system prompt: base + editable style rules + optional filter."""
+    parts = [PROMPT_BASE.strip()]
+    style = _load_style_rules()
+    if style:
+        parts.append(f"\nSTYLE RULES:\n{style}")
+    if content_filter_enabled:
+        parts.append("\nIMPORTANT: Filter out anything inappropriate, harmful, violent, or sexual — replace with something creative and safe.")
+    return "\n".join(parts)
 
 
 async def transform_prompt_ollama(raw_prompt: str) -> str | None:
@@ -271,7 +266,7 @@ async def transform_prompt_ollama(raw_prompt: str) -> str | None:
                 json={
                     "model": OLLAMA_MODEL,
                     "prompt": raw_prompt,
-                    "system": PROMPT_SYSTEM,
+                    "system": _get_prompt_system(),
                     "stream": False,
                     "options": {"temperature": 0.8, "num_predict": 60},
                 },
@@ -300,7 +295,7 @@ async def transform_prompt_groq(raw_prompt: str) -> str | None:
                 json={
                     "model": settings.groq_model,
                     "messages": [
-                        {"role": "system", "content": PROMPT_SYSTEM},
+                        {"role": "system", "content": _get_prompt_system()},
                         {"role": "user", "content": raw_prompt},
                     ],
                     "temperature": 0.8,
@@ -426,11 +421,28 @@ for f in sorted(GALLERY_DIR.glob("*.jpg")):
         "timestamp": ts,
     })
 
+if gallery:
+    active_gallery_filename = gallery[-1]["filename"]
+
 
 # ─── Payments state ───
 payments: list[dict] = []  # [{sats, prompt, timestamp, payment_hash}]
 total_sats = 0
 total_zaps = 0
+last_prompt_is_zap = False  # True when prompt change came from a zap, False for replay
+
+
+def _set_active_gallery(filename: str | None) -> None:
+    """Track which gallery image is currently the active build in the UI."""
+    global active_gallery_filename
+    active_gallery_filename = filename
+
+
+def _get_active_gallery_entry() -> dict | None:
+    """Return the active gallery entry, if any."""
+    if not active_gallery_filename:
+        return None
+    return next((g for g in gallery if g["filename"] == active_gallery_filename), None)
 
 
 # ─── API ───
@@ -469,6 +481,26 @@ async def set_sd_prefix(data: dict):
 @app.get("/api/sd_prefix")
 async def get_sd_prefix():
     return {"prefix": sd_prompt_prefix}
+
+
+@app.get("/api/prompt_style")
+async def get_prompt_style():
+    """Get the current prompt style rules."""
+    return {"style": _load_style_rules(), "filter": content_filter_enabled}
+
+
+@app.post("/api/prompt_style")
+async def set_prompt_style(data: dict):
+    """Save prompt style rules to file and optionally toggle content filter."""
+    global content_filter_enabled
+    style = data.get("style", "").strip()
+    if style:
+        PROMPT_STYLE_FILE.write_text(style, encoding="utf-8")
+        logger.info("[style] Updated prompt_style.txt (%d chars)", len(style))
+    if "filter" in data:
+        content_filter_enabled = bool(data["filter"])
+        logger.info("[style] Content filter: %s", content_filter_enabled)
+    return {"status": "ok", "filter": content_filter_enabled}
 
 
 @app.post("/api/paid")
@@ -518,10 +550,12 @@ async def get_payments():
 @app.post("/api/zap")
 async def zap(data: dict):
     """Main entry: receive a prompt (from LNbits webhook or UI), transform it, send to stream."""
+    global last_prompt_is_zap
     raw_prompt = data.get("prompt", "").strip()
     sats = data.get("sats", 0)
     if not raw_prompt:
         return {"status": "error", "reason": "no prompt"}
+    last_prompt_is_zap = True
 
     # Transform with LLM
     prompt = await transform_prompt(raw_prompt)
@@ -560,6 +594,7 @@ async def zap(data: dict):
             "timestamp": ts,
             "type": "seed",
         })
+        _set_active_gallery(filename)
 
     # Send seed image + prompt to StreamDiffusion
     # Step 1: Load image from API (already done above)
@@ -578,13 +613,13 @@ async def zap(data: dict):
         # Wait 1s for image to arrive in StreamDiffusion
         await asyncio.sleep(1)
         async with httpx.AsyncClient(timeout=5) as client:
-            # Lock-in: seed image dominates for 2 seconds
-            await client.post(f"{STREAM_URL}/api/feedback", json={"strength": 0.21})
+            # Lock-in: keep new image fixed for 81 seconds
+            await client.post(f"{STREAM_URL}/api/feedback", json={"strength": 0.35})
             await client.post(f"{STREAM_URL}/api/noise", json={"strength": 0.0})
-        logger.info("[zap] lock-in at 0.21")
-        await asyncio.sleep(2)
+        logger.info("[zap] lock-in at 0.35 for 81s")
+        await asyncio.sleep(81)
         async with httpx.AsyncClient(timeout=5) as client:
-            # Evolve: let it drift
+            # Evolve: let it drift after lock-in
             await client.post(f"{STREAM_URL}/api/feedback", json={"strength": 0.6})
             await client.post(f"{STREAM_URL}/api/noise", json={"strength": 0.015})
         logger.info("[zap] ramped to feedback=0.6 noise=0.015")
@@ -619,15 +654,18 @@ async def feed(data: dict):
 @app.post("/api/replay")
 async def replay(data: dict):
     """Replay a gallery image: set it as base + its prompt with staged feedback."""
+    global last_prompt_is_zap
+    last_prompt_is_zap = False
     filename = data.get("filename")
     entry = next((g for g in gallery if g["filename"] == filename), None)
     if not entry:
         return {"status": "error", "reason": "not found"}
+    _set_active_gallery(filename)
     async with httpx.AsyncClient(timeout=15) as client:
         img_path = GALLERY_DIR / filename
         if img_path.exists():
             # Lock-in: low feedback so image dominates
-            await client.post(f"{STREAM_URL}/api/feedback", json={"strength": 0.1})
+            await client.post(f"{STREAM_URL}/api/feedback", json={"strength": 0.35})
             await client.post(f"{STREAM_URL}/api/noise", json={"strength": 0.0})
             b64 = base64.b64encode(img_path.read_bytes()).decode()
             await client.post(f"{STREAM_URL}/api/image", json={"image_base64": b64})
@@ -658,6 +696,7 @@ async def save_frame():
 @app.post("/api/logo")
 async def show_logo():
     """Show 600B logo."""
+    _set_active_gallery(None)
     async with httpx.AsyncClient(timeout=15) as client:
         img_path = TEST_IMAGES_DIR / LOGO_IMAGE
         if img_path.exists():
@@ -673,6 +712,39 @@ async def get_gallery():
     return {"gallery": gallery}
 
 
+@app.get("/api/active_build")
+async def get_active_build():
+    """Return the currently active gallery build for the control board preview."""
+    entry = _get_active_gallery_entry()
+    if not entry:
+        return {"entry": None}
+    return {
+        "entry": entry,
+        "image_url": f"/gallery/{entry['filename']}",
+    }
+
+
+@app.post("/api/gallery/upload")
+async def gallery_upload(file: UploadFile):
+    """Upload an image to the gallery."""
+    content = await file.read()
+    ts = int(time.time() * 1000)
+    ext = Path(file.filename).suffix.lower() or ".jpg"
+    filename = f"upload_{ts}{ext}"
+    (GALLERY_DIR / filename).write_bytes(content)
+    entry = {
+        "filename": filename,
+        "prompt": "",
+        "raw_prompt": "",
+        "sats": 0,
+        "timestamp": ts,
+        "type": "upload",
+    }
+    gallery.append(entry)
+    logger.info("[gallery] Uploaded %s (%d bytes)", filename, len(content))
+    return {"status": "ok", "filename": filename}
+
+
 @app.post("/api/gallery/delete")
 async def gallery_delete(data: dict):
     """Delete a gallery image."""
@@ -683,18 +755,22 @@ async def gallery_delete(data: dict):
     if path.exists():
         path.unlink()
         gallery[:] = [g for g in gallery if g["filename"] != filename]
+        if active_gallery_filename == filename:
+            _set_active_gallery(gallery[-1]["filename"] if gallery else None)
         return {"status": "ok"}
     return {"status": "error", "reason": "not found"}
 
 
 @app.post("/api/drift")
 async def set_drift(data: dict):
-    """Enable/disable auto prompt drift. Sends first prompt immediately."""
-    global auto_drift_enabled
-    auto_drift_enabled = bool(data.get("enabled", False))
-    logger.info("[drift] %s", "enabled" if auto_drift_enabled else "disabled")
+    """Enable/disable auto prompt rotation."""
+    global prompt_drift_enabled, prompt_drift_interval
+    prompt_drift_enabled = bool(data.get("enabled", False))
+    if "interval" in data:
+        prompt_drift_interval = max(10, int(data["interval"]))
+    logger.info("[drift] %s (every %ds)", "enabled" if prompt_drift_enabled else "disabled", prompt_drift_interval)
     # Trigger first prompt immediately
-    if auto_drift_enabled:
+    if prompt_drift_enabled:
         place = random.choice(DRIFT_PLACES)
         vibe = random.choice(DRIFT_VIBES)
         short = f"{place} {vibe.split()[0]}"
@@ -704,14 +780,19 @@ async def set_drift(data: dict):
             logger.info("[drift] first prompt → '%s'", short)
         except Exception:
             pass
-    return {"status": "ok", "drift": auto_drift_enabled}
+    return {"status": "ok", "drift": prompt_drift_enabled}
 
 
 @app.get("/api/stream_status")
 async def stream_status():
+    global last_prompt_is_zap
     try:
         async with httpx.AsyncClient(timeout=3) as client:
-            return (await client.get(f"{STREAM_URL}/api/status")).json()
+            data = (await client.get(f"{STREAM_URL}/api/status")).json()
+            data["is_zap"] = last_prompt_is_zap
+            if last_prompt_is_zap:
+                last_prompt_is_zap = False  # consume flag so it only fires once
+            return data
     except Exception:
         return {"ready": False, "error": "stream server unreachable"}
 
@@ -732,7 +813,7 @@ async def proxy_frame():
     """Proxy single frame from StreamDiffusion."""
     async with httpx.AsyncClient(timeout=5) as client:
         resp = await client.get(f"{STREAM_URL}/frame")
-        return StreamingResponse(io.BytesIO(resp.content), media_type="image/jpeg")
+        return Response(content=resp.content, media_type="image/jpeg")
 
 
 # ─── Docker control (StreamDiffusion container via WSL) ───
@@ -741,6 +822,7 @@ DOCKER_CONTAINER = "streamdiff"
 DOCKER_IMAGE = "streamdiffusion:latest"
 DOCKER_HF_CACHE = settings.docker_hf_cache
 DOCKER_STREAM_SERVER = settings.docker_stream_server
+DOCKER_ENGINES_CACHE = settings.docker_engines_cache
 
 # SD 1.5 model presets — all fit in 12GB VRAM with TensorRT
 # Model presets — reference: github.com/cumulo-autumn/StreamDiffusion
@@ -776,6 +858,36 @@ MODEL_PRESETS = {
         "STEPS": "32",
         "CFG_TYPE": "none",
     },
+    "revanimated": {
+        "label": "ReV Animated (vibrant)",
+        "MODEL": "stablediffusionapi/rev-animated",
+        "STEPS": "22,32,45",
+        "CFG_TYPE": "none",
+    },
+    "absolutereality": {
+        "label": "Absolute Reality 1.8",
+        "MODEL": "digiplay/AbsoluteReality_v1.8.1",
+        "STEPS": "22,32,45",
+        "CFG_TYPE": "none",
+    },
+    "anything5": {
+        "label": "Anything V5 (anime)",
+        "MODEL": "stablediffusionapi/anything-v5",
+        "STEPS": "22,32,45",
+        "CFG_TYPE": "none",
+    },
+    "deliberate": {
+        "label": "Deliberate V2 (creative)",
+        "MODEL": "XpucT/Deliberate",
+        "STEPS": "22,32,45",
+        "CFG_TYPE": "none",
+    },
+    "counterfeit": {
+        "label": "Counterfeit V3 (anime+)",
+        "MODEL": "gsdf/Counterfeit-V3.0",
+        "STEPS": "22,32,45",
+        "CFG_TYPE": "none",
+    },
 }
 
 
@@ -801,6 +913,39 @@ async def docker_status():
     if code == 0:
         return {"status": out, "container": DOCKER_CONTAINER}
     return {"status": "not_found", "container": DOCKER_CONTAINER}
+
+
+@app.get("/api/docker/containers")
+async def docker_containers():
+    """List all Docker containers with status."""
+    code, out = await _wsl_docker(
+        "ps -a --format '{{.Names}}|{{.Status}}|{{.Image}}'", timeout=10
+    )
+    if code != 0:
+        return {"containers": []}
+    containers = []
+    for line in out.strip().split("\n"):
+        if not line or "|" not in line:
+            continue
+        parts = line.split("|", 2)
+        containers.append({
+            "name": parts[0],
+            "status": parts[1],
+            "image": parts[2] if len(parts) > 2 else "",
+        })
+    return {"containers": containers}
+
+
+@app.post("/api/docker/kill")
+async def docker_kill(data: dict):
+    """Stop and remove a specific container by name."""
+    name = data.get("name", "").strip()
+    if not name:
+        return {"status": "error", "reason": "no name"}
+    await _wsl_docker(f"stop {name}", timeout=30)
+    await _wsl_docker(f"rm {name}", timeout=10)
+    logger.info("Docker container '%s' killed and removed", name)
+    return {"status": "removed", "name": name}
 
 
 @app.post("/api/docker/start")
@@ -841,8 +986,30 @@ async def docker_restart():
 
 @app.get("/api/models")
 async def list_models():
-    """List available model presets."""
-    return {"models": {k: v["label"] for k, v in MODEL_PRESETS.items()}}
+    """List available model presets with download status."""
+    # Check which models are already downloaded in HF cache (read from disk, not container)
+    downloaded = set()
+    proc = await asyncio.create_subprocess_exec(
+        "wsl", "-d", "Ubuntu", "--", "bash", "-c", f"ls {DOCKER_HF_CACHE}/hub/ 2>/dev/null",
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+    )
+    try:
+        stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=5)
+        out = stdout.decode().strip()
+        for line in out.split("\n"):
+            if line.startswith("models--"):
+                # models--Owner--Name → Owner/Name
+                hf_id = line[len("models--"):].replace("--", "/", 1)
+                downloaded.add(hf_id)
+    except (asyncio.TimeoutError, Exception):
+        pass
+    models = {}
+    for k, v in MODEL_PRESETS.items():
+        models[k] = {
+            "label": v["label"],
+            "downloaded": v["MODEL"] in downloaded,
+        }
+    return {"models": models}
 
 
 @app.get("/api/current_model")
@@ -900,6 +1067,7 @@ async def switch_model(data: dict):
         f"run -d --name {DOCKER_CONTAINER} --gpus all -p 7860:7860 "
         f"{env_flags} "
         f"-v {DOCKER_HF_CACHE}:/cache "
+        f"-v {DOCKER_ENGINES_CACHE}:/streamdiffusion/engines "
         f"-v {DOCKER_STREAM_SERVER}:/streamdiffusion/stream_server.py "
         f"-w /streamdiffusion "
         f"{DOCKER_IMAGE} "
@@ -910,6 +1078,21 @@ async def switch_model(data: dict):
         logger.info("Container recreated with model %s", model)
         return {"status": "switching", "model": preset_name, "label": preset["label"]}
     return {"status": "error", "detail": out}
+
+
+@app.post("/api/reload")
+async def reload_server():
+    """Restart the Python server process to apply code changes."""
+    import subprocess
+    logger.info("[reload] Restarting server...")
+
+    async def _restart():
+        await asyncio.sleep(0.5)  # Let response flush
+        subprocess.Popen([sys.executable] + sys.argv, creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
+        os._exit(0)
+
+    asyncio.create_task(_restart())
+    return {"status": "restarting"}
 
 
 @app.post("/api/upload")
@@ -936,6 +1119,159 @@ async def fullscreen_page():
     return FULLSCREEN_HTML
 
 
+GALLERY_HTML = """<!DOCTYPE html><html><head><meta charset="utf-8"><title>ZapViz Gallery</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+body{background:#0a0a0a;color:#e0e0e0;font-family:system-ui,sans-serif;padding:12px}
+:root{--o:#f7931a;--t:#e0e0e0;--d:#888}
+h1{font-size:1.2rem;color:var(--o);margin-bottom:12px;font-weight:500}
+.bar{display:flex;gap:8px;align-items:center;margin-bottom:12px;flex-wrap:wrap}
+.bar a{color:var(--o);text-decoration:none;font-size:.8rem}
+.bar button,.bar label{font-size:.7rem;padding:4px 10px;border:1px solid #333;border-radius:4px;background:#1a1a1a;color:var(--t);cursor:pointer}
+.bar button:hover{opacity:.8}
+.bar .bd{background:#600;color:#fff}
+#upload{display:none}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:8px}
+.card{background:#111;border:1px solid #222;border-radius:6px;overflow:hidden;cursor:pointer;position:relative;transition:border-color .2s}
+.card:hover{border-color:var(--o)}
+.card.selected{border-color:#f00;opacity:0.6}
+.card img{width:100%;aspect-ratio:1;object-fit:cover;display:block}
+.card .info{padding:6px;font-size:.6rem}
+.card .info .prompt{color:var(--t);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.card .info .meta{color:var(--d);margin-top:2px}
+.card .info .sats{color:var(--o)}
+.preview{position:fixed;top:0;left:0;width:100%;height:100%;background:rgba(0,0,0,0.9);z-index:100;display:none;align-items:center;justify-content:center;flex-direction:column;gap:12px;cursor:pointer}
+.preview.show{display:flex}
+.preview img{max-width:90vw;max-height:75vh;border-radius:8px}
+.preview .det{color:var(--t);font-size:.8rem;text-align:center;max-width:80vw}
+.preview .det .sats{color:var(--o);font-weight:bold}
+.preview .acts{display:flex;gap:8px}
+.preview .acts button{padding:6px 16px;border:1px solid #333;border-radius:4px;background:#1a1a1a;color:var(--t);cursor:pointer;font-size:.75rem}
+.preview .acts button:hover{opacity:.8}
+.preview .acts .bd{background:#600;color:#fff}
+.preview .acts .replay{background:var(--o);color:#000}
+</style></head><body>
+<div class="bar">
+  <h1>ZapViz Gallery</h1>
+  <a href="/">← Control</a>
+  <button onclick="document.getElementById('upload').click()">Upload</button>
+  <input type="file" id="upload" accept="image/*" multiple onchange="uploadFiles(this.files)">
+  <button class="bd" onclick="deleteSelected()">Delete Selected</button>
+  <label style="font-size:.65rem;color:var(--d);display:flex;align-items:center;gap:3px;margin-left:auto">
+    <input type="checkbox" id="gal-auto" onchange="toggleGalAuto()" style="accent-color:var(--o)"> Auto-rotate every
+    <input type="number" id="gal-sec" value="30" min="5" max="300" step="5" style="width:50px;background:#1a1a1a;border:1px solid #333;color:var(--o);border-radius:3px;padding:1px;font-size:.65rem;text-align:center">s
+  </label>
+  <span id="status" style="font-size:.65rem;color:var(--d)"></span>
+</div>
+<div class="grid" id="grid"></div>
+<div class="preview" id="preview" onclick="closePreview()">
+  <img id="pv-img" src="">
+  <div class="det">
+    <div id="pv-prompt"></div>
+    <div><span class="sats" id="pv-sats"></span> <span id="pv-time"></span></div>
+  </div>
+  <div class="acts" onclick="event.stopPropagation()">
+    <button class="replay" onclick="replayPreview()">Replay</button>
+    <button class="bd" onclick="deletePreview()">Delete</button>
+  </div>
+</div>
+<script>
+let items=[],selected=new Set(),previewItem=null;
+
+async function load(){
+  const r=await fetch('/api/gallery');const d=await r.json();
+  items=d.gallery||[];
+  const g=document.getElementById('grid');g.innerHTML='';
+  items.slice().reverse().forEach(e=>{
+    const c=document.createElement('div');c.className='card';c.dataset.fn=e.filename;
+    if(selected.has(e.filename))c.classList.add('selected');
+    const img=document.createElement('img');img.src='/gallery/'+e.filename;img.loading='lazy';
+    const info=document.createElement('div');info.className='info';
+    const pr=document.createElement('div');pr.className='prompt';pr.textContent=e.prompt||e.raw_prompt||'(no prompt)';
+    const meta=document.createElement('div');meta.className='meta';
+    const ago=e.timestamp?Math.round((Date.now()-e.timestamp)/60000):0;
+    meta.innerHTML=(e.sats?'<span class="sats">'+e.sats+' sats</span> · ':'')+
+      (ago<1?'just now':ago<60?ago+'m ago':Math.round(ago/60)+'h ago');
+    info.appendChild(pr);info.appendChild(meta);
+    c.appendChild(img);c.appendChild(info);
+    c.onclick=(ev)=>{
+      if(ev.shiftKey){toggleSelect(e.filename,c);return}
+      openPreview(e)};
+    g.appendChild(c)});
+  document.getElementById('status').textContent=items.length+' images';
+}
+
+function toggleSelect(fn,card){
+  if(selected.has(fn)){selected.delete(fn);card.classList.remove('selected')}
+  else{selected.add(fn);card.classList.add('selected')}
+}
+
+function openPreview(e){
+  previewItem=e;
+  document.getElementById('pv-img').src='/gallery/'+e.filename;
+  document.getElementById('pv-prompt').textContent=e.prompt||e.raw_prompt||'(no prompt)';
+  document.getElementById('pv-sats').textContent=e.sats?e.sats+' sats':'';
+  const ago=e.timestamp?Math.round((Date.now()-e.timestamp)/60000):0;
+  document.getElementById('pv-time').textContent=ago<1?'just now':ago<60?ago+'m ago':Math.round(ago/60)+'h ago';
+  document.getElementById('preview').classList.add('show');
+}
+function closePreview(){document.getElementById('preview').classList.remove('show');previewItem=null}
+
+async function replayPreview(){
+  if(!previewItem)return;
+  await fetch('/api/replay',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({filename:previewItem.filename})});
+  document.getElementById('status').textContent='Replaying: '+(previewItem.prompt||previewItem.filename);
+}
+
+async function deletePreview(){
+  if(!previewItem||!confirm('Delete this image?'))return;
+  await fetch('/api/gallery/delete',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({filename:previewItem.filename})});
+  closePreview();load();
+}
+
+async function deleteSelected(){
+  if(!selected.size||!confirm('Delete '+selected.size+' images?'))return;
+  for(const fn of selected){
+    await fetch('/api/gallery/delete',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({filename:fn})})}
+  selected.clear();load();
+}
+
+async function uploadFiles(files){
+  for(const f of files){
+    const fd=new FormData();fd.append('file',f);
+    await fetch('/api/gallery/upload',{method:'POST',body:fd})}
+  load();document.getElementById('upload').value='';
+  document.getElementById('status').textContent='Uploaded '+files.length+' file(s)';
+}
+
+load();
+
+let galAutoTimer=null;
+function toggleGalAuto(){
+  if(document.getElementById('gal-auto').checked){runGalAuto()}
+  else{clearTimeout(galAutoTimer);galAutoTimer=null}
+}
+async function runGalAuto(){
+  if(!document.getElementById('gal-auto').checked)return;
+  if(items.length){
+    const e=items[Math.floor(Math.random()*items.length)];
+    await fetch('/api/replay',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({filename:e.filename})});
+    document.getElementById('status').textContent='Auto: '+(e.prompt||e.filename)}
+  const sec=parseInt(document.getElementById('gal-sec').value)||30;
+  galAutoTimer=setTimeout(runGalAuto,sec*1000);
+}
+</script></body></html>"""
+
+
+@app.get("/gallery-view", response_class=HTMLResponse)
+async def gallery_page():
+    return GALLERY_HTML
+
+
 @app.get("/beamer", response_class=HTMLResponse)
 async def beamer_page():
     """Fullscreen for beamer — auto-fullscreen, resolution from query params."""
@@ -948,17 +1284,47 @@ CONTROL_HTML = """<!DOCTYPE html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>ZapViz Control</title>
 <style>
-:root{--o:#f7931a;--bg:#0a0a0a;--card:#151515;--t:#ddd;--d:#555}
+:root{
+  --o:#f7931a;
+  --o2:#ffbf59;
+  --bg:#07090d;
+  --bg2:#111721;
+  --card:rgba(17,22,29,0.88);
+  --card-hi:rgba(22,28,36,0.96);
+  --line:#232c37;
+  --t:#edf2f7;
+  --d:#7f8b99;
+  --shadow:0 18px 46px rgba(0,0,0,0.28);
+}
 *{margin:0;padding:0;box-sizing:border-box}
-body{background:var(--bg);color:var(--t);font-family:'Segoe UI',sans-serif}
-nav{display:flex;gap:16px;padding:8px 16px;border-bottom:1px solid #222;align-items:center}
-nav a{color:var(--o);text-decoration:none;font-weight:bold;font-size:0.9rem}
+body{
+  background:
+    radial-gradient(circle at top left, rgba(247,147,26,0.18), transparent 28%),
+    radial-gradient(circle at top right, rgba(45,163,255,0.10), transparent 24%),
+    linear-gradient(180deg, var(--bg2), var(--bg));
+  color:var(--t);
+  font-family:Bahnschrift, "Trebuchet MS", "Segoe UI", sans-serif;
+}
+nav{
+  position:sticky;top:0;z-index:20;display:flex;gap:16px;padding:10px 18px;
+  border-bottom:1px solid var(--line);align-items:center;
+  background:rgba(7,9,13,0.82);backdrop-filter:blur(18px)
+}
+nav a{color:var(--o);text-decoration:none;font-weight:700;font-size:0.9rem;letter-spacing:.02em}
 nav .spacer{flex:1}
-nav .live{font-size:.75rem;color:var(--d);font-family:monospace}
+nav .live{
+  font-size:.72rem;color:var(--d);font-family:Consolas,monospace;
+  border:1px solid var(--line);border-radius:999px;padding:4px 10px;
+  background:rgba(17,22,29,0.78)
+}
 .L{display:grid;grid-template-columns:1fr 1fr;gap:12px;padding:12px;max-width:1400px;margin:0 auto}
 @media(max-width:900px){.L{grid-template-columns:1fr}}
-.c{background:var(--card);border-radius:8px;padding:10px;margin-bottom:8px}
-.c h2{color:var(--o);font-size:0.65rem;margin-bottom:6px;text-transform:uppercase;letter-spacing:1px}
+.c{
+  background:linear-gradient(180deg,var(--card-hi),var(--card));
+  border:1px solid var(--line);border-radius:14px;padding:12px;margin-bottom:10px;
+  box-shadow:var(--shadow)
+}
+.c h2{color:var(--o);font-size:0.65rem;margin-bottom:8px;text-transform:uppercase;letter-spacing:1.3px}
 .preview{position:relative;background:#000;border-radius:8px;overflow:hidden}
 .preview canvas{width:100%;display:block}
 .b{position:absolute;padding:3px 8px;border-radius:4px;font-size:0.75rem;font-weight:bold;z-index:2}
@@ -984,13 +1350,22 @@ nav .live{font-size:.75rem;color:var(--d);font-family:monospace}
 .gal-item img.active{border:2px solid var(--o);box-shadow:0 0 8px rgba(247,147,26,0.5)}
 .gal-x{position:absolute;top:1px;right:1px;width:14px;height:14px;background:rgba(100,0,0,.8);color:#fff;border:none;border-radius:50%;font-size:8px;cursor:pointer;display:none;line-height:14px;text-align:center;padding:0}
 .gal-item:hover .gal-x{display:block}
-input[type=text]{width:100%;padding:7px 10px;background:#1a1a1a;border:1px solid #333;color:#fff;border-radius:6px;font-size:.85rem}
-input[type=text]:focus{border-color:var(--o);outline:none}
-button{padding:6px 14px;background:var(--o);color:#000;border:none;border-radius:6px;font-weight:bold;cursor:pointer;font-size:.8rem}
-button:hover{opacity:.85}
-.bs{background:#333;color:var(--t)}
-.ba{background:#333;color:var(--t)}.ba.on{background:var(--o);color:#000}
-.bd{background:#600;color:#fff}
+input[type=text]{
+  width:100%;padding:8px 10px;background:#111722;border:1px solid var(--line);color:#fff;
+  border-radius:8px;font-size:.85rem
+}
+input[type=text]:focus{border-color:var(--o);outline:none;box-shadow:0 0 0 3px rgba(247,147,26,0.12)}
+button{
+  padding:7px 14px;background:linear-gradient(135deg,var(--o2),var(--o));color:#000;border:none;
+  border-radius:8px;font-weight:800;cursor:pointer;font-size:.78rem;letter-spacing:.01em;
+  transition:transform .14s ease,opacity .14s ease,box-shadow .14s ease;box-shadow:0 10px 24px rgba(247,147,26,0.18)
+}
+button:hover{opacity:.95;transform:translateY(-1px)}
+.bs,.ba{
+  background:#151c25;color:var(--t);border:1px solid var(--line);box-shadow:none
+}
+.ba.on{background:linear-gradient(135deg,var(--o2),var(--o));color:#000;border-color:rgba(247,147,26,0.55)}
+.bd{background:#641111;color:#fff;box-shadow:none}
 .p{max-height:calc(100vh - 50px);overflow-y:auto}
 pre#raw{font-size:.6rem;color:var(--d);white-space:pre-wrap;max-height:50px;overflow:auto}
 .gal{display:grid;grid-template-columns:repeat(auto-fill,minmax(50px,1fr));gap:3px;max-height:100px;overflow-y:auto}
@@ -1024,9 +1399,26 @@ pre#raw{font-size:.6rem;color:var(--d);white-space:pre-wrap;max-height:50px;over
 .cw{display:flex;flex-wrap:wrap;gap:3px;padding:3px 0 2px 0}
 .cw-dot{width:18px;height:18px;border-radius:50%;cursor:pointer;border:2px solid transparent;transition:all .15s;opacity:0.3;flex-shrink:0}
 .cw-dot.on{opacity:1;border-color:#fff;box-shadow:0 0 8px currentColor}
+.mode-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+.mode-btn{
+  min-height:68px;padding:10px 12px;border:1px solid var(--line);border-radius:12px;
+  background:linear-gradient(180deg,rgba(20,25,32,0.96),rgba(15,19,25,0.92));
+  color:var(--t);text-align:left;box-shadow:none
+}
+.mode-btn span{display:block;font-size:.82rem;font-weight:800}
+.mode-btn small{display:block;margin-top:4px;color:var(--d);font-size:.63rem;line-height:1.35}
+.mode-btn:hover{border-color:rgba(247,147,26,0.45);box-shadow:0 0 0 1px rgba(247,147,26,0.15) inset}
+.audio-readout{
+  display:flex;gap:8px;flex-wrap:wrap;margin-top:6px;font-size:.6rem;color:var(--d);
+  font-family:Consolas,monospace
+}
+.audio-readout span{
+  padding:3px 7px;border-radius:999px;border:1px solid var(--line);background:#111722
+}
 </style></head><body>
 <nav>
   <a href="/">ZapViz</a>
+  <a href="/gallery-view">Gallery</a>
   <a href="/fullscreen" target="_blank">Fullscreen</a>
   <div class="spacer"></div>
   <span class="live" id="nav-model" style="color:var(--o)">--</span>
@@ -1036,26 +1428,45 @@ pre#raw{font-size:.6rem;color:var(--d);white-space:pre-wrap;max-height:50px;over
 <div class="L">
   <!-- LEFT: AI Generation + Controls -->
   <div class="p">
-    <img id="raw" src="" style="display:none">
     <div class="c"><h2>Zap Prompt</h2>
       <input type="text" id="pr" placeholder="describe anything... AI transforms it">
       <input type="text" id="theme" placeholder="style theme (e.g. party, cyberpunk, bitcoin)" style="margin-top:4px">
       <div class="r"><button onclick="zap()">Zap!</button><button class="bs" onclick="saveFrame()">Save</button></div>
       <div id="zap-result"></div>
     </div>
-    <div class="c"><h2>Pay to Zap</h2>
-      <div style="display:flex;gap:10px;align-items:center">
-        <img id="qr" src="/api/qr" style="width:120px;height:120px;border-radius:6px;background:#fff;padding:4px">
-        <div style="font-size:.7rem;color:var(--d)">
-          <div>Scan with Lightning wallet</div>
-          <div>Send sats + prompt as memo</div>
-          <div style="color:var(--o);margin-top:4px">Min: 21 sats</div>
-        </div>
+    <div class="c"><h2>Prompt Style Rules</h2>
+      <textarea id="style-rules" rows="6" style="width:100%;background:#111;border:1px solid #333;color:var(--t);font-size:.65rem;font-family:monospace;padding:4px;border-radius:4px;resize:vertical" placeholder="LLM system prompt for transforming zap memos into SD prompts..."></textarea>
+      <div class="r" style="margin-top:4px">
+        <button class="bs" onclick="saveStyle()">Save</button>
+        <button class="bs" onclick="loadStyle()">Reload</button>
+        <label style="font-size:.65rem;color:var(--d);display:flex;align-items:center;gap:4px;margin-left:8px">
+          <input type="checkbox" id="content-filter" onchange="saveStyle()" style="accent-color:var(--o)"> Content filter
+        </label>
       </div>
+    </div>
+    <div class="c" style="padding:0;overflow:hidden;position:relative">
+      <img id="live-preview" src="/test_images/black.png" style="width:100%;aspect-ratio:16/9;object-fit:cover;display:block;background:#111;cursor:pointer" onclick="pvLive()">
+      <div id="live-prompt" style="position:absolute;bottom:0;left:0;right:0;padding:6px 8px;background:linear-gradient(transparent,rgba(0,0,0,0.85));font-size:.65rem;color:var(--t);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">--</div>
+      <div style="position:absolute;top:6px;left:6px;display:flex;gap:4px;align-items:center">
+        <button onclick="pvPrev()" style="background:rgba(0,0,0,0.6);border:1px solid #555;color:var(--t);border-radius:3px;padding:1px 8px;font-size:.7rem;cursor:pointer">◀</button>
+        <button onclick="pvNext()" style="background:rgba(0,0,0,0.6);border:1px solid #555;color:var(--t);border-radius:3px;padding:1px 8px;font-size:.7rem;cursor:pointer">▶</button>
+        <button onclick="pvLive()" style="background:rgba(0,0,0,0.6);border:1px solid #555;color:var(--t);border-radius:3px;padding:1px 8px;font-size:.65rem;cursor:pointer">Active</button>
+        <button onclick="pvReplay()" style="background:rgba(0,0,0,0.6);border:1px solid var(--o);color:var(--o);border-radius:3px;padding:1px 8px;font-size:.65rem;cursor:pointer">Replay</button>
+        <button onclick="pvDelete()" style="background:rgba(0,0,0,0.6);border:1px solid #600;color:#f66;border-radius:3px;padding:1px 6px;font-size:.6rem;cursor:pointer">✕</button>
+      </div>
+      <div style="position:absolute;top:6px;right:6px;display:flex;gap:4px;align-items:center">
+        <label style="font-size:.6rem;color:var(--d);display:flex;align-items:center;gap:3px;background:rgba(0,0,0,0.6);padding:2px 6px;border-radius:3px">
+          <input type="checkbox" id="drift-on2" onchange="toggleDrift2()" style="accent-color:var(--o)"> Drift
+          <input type="number" id="drift-sec2" value="30" min="10" max="300" step="10" style="width:40px;background:#1a1a1a;border:1px solid #333;color:var(--o);border-radius:3px;padding:0 2px;font-size:.6rem;text-align:center">s
+        </label>
+      </div>
+      <span id="pv-counter" style="position:absolute;bottom:6px;right:8px;font-size:.55rem;color:var(--d)"></span>
     </div>
     <div class="c"><h2>SD Style Prefix</h2>
       <input type="text" id="sdpfx" placeholder="e.g. oil painting, neon cyberpunk, watercolor (prepended to ALL SD prompts)">
-      <div class="r"><button class="bs" onclick="setPrefix()">Set</button><button class="bs" onclick="document.getElementById('sdpfx').value='';setPrefix()">Clear</button><button class="bs" onclick="show600()">600B Logo</button></div>
+      <div class="r"><button class="bs" onclick="setPrefix()">Set</button><button class="bs" onclick="document.getElementById('sdpfx').value='';setPrefix()">Clear</button>
+        <button class="bs" onclick="logo600prompt()" style="border-color:var(--o)" title="Send logo as seed image to SD">600B Prompt</button>
+        <button class="bs" onclick="logo600overlay()" title="Blend logo over screen as overlay effect">600B Overlay</button></div>
     </div>
     <div class="two-col">
       <div class="c"><h2>SD Prompt</h2>
@@ -1079,6 +1490,14 @@ pre#raw{font-size:.6rem;color:var(--d);white-space:pre-wrap;max-height:50px;over
       <div class="sr"><label>Guidance</label><input type="range" id="gs" min="50" max="200" value="120" oninput="lv()"><input class="v" id="gs-v" value="1.20" onchange="fromVal('gs',100)"></div>
       <div class="sr"><label>Delta</label><input type="range" id="dt" min="0" max="200" value="50" oninput="lv()"><input class="v" id="dt-v" value="0.50" onchange="fromVal('dt',100)"></div>
     </div>
+    <div class="c"><h2>Quick Modes</h2>
+      <div class="mode-grid">
+        <button class="mode-btn" onclick="applyPreset('speed')"><span>Speed</span><small>Weniger Drift, weniger FX, maximale Reaktionsreserve.</small></button>
+        <button class="mode-btn" onclick="applyPreset('balanced')"><span>Balanced</span><small>Solider Default zwischen Stabilitaet, Details und Bewegung.</small></button>
+        <button class="mode-btn" onclick="applyPreset('music')"><span>Music Video</span><small>Mehr Beat-Reaktion, mehr Farbe, Autopilot fuer Live-Sets.</small></button>
+        <button class="mode-btn" onclick="applyPreset('lock')"><span>Seed Lock</span><small>Haelt das Seed laenger sauber, ideal fuer Logos und starke Motive.</small></button>
+      </div>
+    </div>
     <div class="c"><h2>Prompt Drift</h2>
       <div class="r">
         <label style="font-size:.7rem;color:var(--d);display:flex;align-items:center;gap:4px">
@@ -1100,9 +1519,30 @@ pre#raw{font-size:.6rem;color:var(--d);white-space:pre-wrap;max-height:50px;over
         <button onclick="dockerCmd('start')">Start</button>
         <button class="bs" onclick="dockerCmd('restart')">Restart</button>
         <button class="bd" onclick="dockerCmd('stop')">Stop</button>
+        <button class="bs" onclick="reloadServer()" style="margin-left:8px;border-color:#f90" title="Restart Python server to apply code changes">Reload Python</button>
       </div>
-      <div class="r" style="margin-top:4px" id="model-btns"></div>
+      <div id="docker-list" style="margin-top:6px;font-size:.6rem"></div>
+      <div class="r" style="margin-top:6px;align-items:center">
+        <select id="model-select" style="flex:1;background:#1a1a1a;border:1px solid #333;color:var(--t);border-radius:4px;padding:3px 6px;font-size:.7rem">
+          <option value="">-- select model --</option>
+        </select>
+        <button class="bs" onclick="switchSelectedModel()" style="margin-left:4px">Switch</button>
+      </div>
       <div id="model-status" style="font-size:.65rem;color:var(--d);margin-top:4px"></div>
+    </div>
+    <div class="c"><h2>Pay to Zap</h2>
+      <div style="display:flex;gap:10px;align-items:center">
+        <img id="qr" src="/api/qr" style="width:100px;height:100px;border-radius:6px;background:#fff;padding:4px">
+        <div style="font-size:.7rem;color:var(--d)">
+          <div>Scan with Lightning wallet</div>
+          <div>Send sats + prompt as memo</div>
+          <div style="display:flex;align-items:center;gap:4px;margin-top:4px">
+            <span style="color:var(--o)">Min:</span>
+            <input type="number" id="min-sats" value="21" min="1" max="100000" style="width:60px;background:#1a1a1a;border:1px solid #333;color:var(--o);border-radius:3px;padding:1px 4px;font-size:.7rem;text-align:center">
+            <span style="color:var(--o)">sats</span>
+          </div>
+        </div>
+      </div>
     </div>
   </div>
   <!-- RIGHT: Payments + Audio + Effects + Output -->
@@ -1114,6 +1554,12 @@ pre#raw{font-size:.6rem;color:var(--d);white-space:pre-wrap;max-height:50px;over
       <div class="r"><button class="ba" id="audio-btn" onclick="toggleAudio()">Enable Audio</button></div>
       <canvas id="waveform" width="340" height="60"></canvas>
       <canvas id="spectrum" width="340" height="40" style="margin-top:2px"></canvas>
+      <div class="audio-readout">
+        <span id="aud-bass">BASS 0.00</span>
+        <span id="aud-mid">MID 0.00</span>
+        <span id="aud-high">HIGH 0.00</span>
+        <span id="aud-beat">BEAT 0.00</span>
+      </div>
       <div class="mixer">
         <div class="mx-hdr">
           <button class="mx-auto" id="auto-mode" onclick="togAuto()">AUTO</button>
@@ -1127,7 +1573,8 @@ pre#raw{font-size:.6rem;color:var(--d);white-space:pre-wrap;max-height:50px;over
             <button class="mx-auto" style="margin-left:auto;font-size:.45rem" onclick="toggleAllColors()">All</button>
             <button class="mx-auto" style="font-size:.45rem" onclick="clearAllColors()">None</button></div>
           <div class="cw" id="color-wheel"></div>
-          <div class="mx-rng"><span>speed</span><input type="range" id="hue-speed" min="1" max="20" value="5" oninput="saveFx()" style="flex:1;accent-color:var(--o)"><span class="mx-v" id="hue-speed-v">5</span></div></div>
+          <div class="mx-rng"><span>speed</span><input type="range" id="hue-speed" min="1" max="20" value="5" oninput="saveFx()" style="flex:1;accent-color:var(--o)"><span class="mx-v" id="hue-speed-v">5</span></div>
+          <div class="mx-rng"><span>bass</span><input type="range" id="hue-bass" min="0" max="100" value="0" oninput="saveFx()" style="flex:1;accent-color:var(--o)" title="Hue reacts to bass — 0=off, 100=full"><span class="mx-v" id="hue-bass-v">0</span></div></div>
         <div class="mx-ch" id="mxc-shake"><div class="mx-top"><button class="mx-tog" id="mt-shake" onclick="togFx(this,'shake')">Shake</button><input type="range" class="mx-sl" id="mp-shake" min="0" max="100" value="50" oninput="saveFx()"><span class="mx-v" id="mv-shake">50</span></div>
           <div class="mx-rng"><span>min</span><input type="range" id="mn-shake" min="0" max="100" value="0" oninput="saveFx()"><span>max</span><input type="range" id="mx-shake" min="0" max="100" value="80" oninput="saveFx()"></div></div>
         <div class="mx-ch" id="mxc-bloom"><div class="mx-top"><button class="mx-tog on" id="mt-bloom" onclick="togFx(this,'bloom')">Bloom</button><input type="range" class="mx-sl" id="mp-bloom" min="0" max="100" value="50" oninput="saveFx()"><span class="mx-v" id="mv-bloom">50</span></div>
@@ -1162,35 +1609,24 @@ pre#raw{font-size:.6rem;color:var(--d);white-space:pre-wrap;max-height:50px;over
     </div>
   </div>
 </div>
-<div style="padding:0 12px 12px;max-width:1400px;margin:0 auto">
-  <div class="c"><h2>Gallery</h2>
-    <div class="gal" id="gal" style="max-height:none;grid-template-columns:repeat(auto-fill,minmax(80px,1fr))"></div>
-    <div class="r" style="margin-top:6px">
-      <button class="bd" onclick="delSelected()" style="font-size:.65rem;padding:3px 8px">Delete Selected</button>
-      <label style="font-size:.65rem;color:var(--d);display:flex;align-items:center;gap:3px;margin-left:auto">
-        <input type="checkbox" id="gal-auto" onchange="toggleGalAuto()" style="accent-color:var(--o)"> Auto-rotate every
-        <input type="number" id="gal-sec" value="30" min="5" max="300" step="5" style="width:60px;background:#1a1a1a;border:1px solid #333;color:var(--o);border-radius:3px;padding:1px;font-size:.65rem;text-align:center">s
-      </label>
-    </div>
-  </div>
-</div>
 <script>
 const DS='http://localhost:7860';
 let _t=null;
-const si=document.getElementById('raw');
 const wfCv=document.getElementById('waveform'),wfCtx=wfCv.getContext('2d');
 const spCv=document.getElementById('spectrum'),spCtx=spCv.getContext('2d');
 
 // ─── Audio ───
 let audioCtx=null,analyser=null,audioOn=false,audioStream=null;
 let freqData=null,timeData=null;
-let bass=0,mid=0,treble=0,beat=false,lastBass=0;
+let bass=0,mid=0,treble=0,beat=false,lastBass=0,beatStrength=0,bassFloor=0;
 
 function toggleAudio(){
   const btn=document.getElementById('audio-btn');
   if(audioOn){audioOn=false;btn.classList.remove('on');btn.textContent='Enable Audio';
     if(audioStream)audioStream.getTracks().forEach(t=>t.stop());
-    if(audioCtx)audioCtx.close();audioCtx=null;analyser=null;return}
+    if(audioCtx)audioCtx.close();audioCtx=null;analyser=null;
+    ['aud-bass','aud-mid','aud-high','aud-beat'].forEach(id=>{const el=document.getElementById(id);if(el)el.textContent=el.textContent.split(' ')[0]+' 0.00'});
+    return}
   navigator.mediaDevices.getUserMedia({audio:true}).then(stream=>{
     audioStream=stream;audioCtx=new AudioContext();analyser=audioCtx.createAnalyser();
     analyser.fftSize=512;analyser.smoothingTimeConstant=0.85;
@@ -1206,8 +1642,15 @@ function updateAudio(){
   analyser.getByteFrequencyData(freqData);
   analyser.getByteTimeDomainData(timeData);
   const avg=(a,s,e)=>{let v=0;for(let i=s;i<e;i++)v+=a[i];return v/((e-s)*255)};
-  bass=avg(freqData,0,8);mid=avg(freqData,8,40);treble=avg(freqData,40,80);
-  beat=bass>0.5&&bass-lastBass>0.1;lastBass=bass;
+  const bassRaw=avg(freqData,0,8),midRaw=avg(freqData,8,40),trebleRaw=avg(freqData,40,80);
+  bassFloor=bassFloor*0.92+bassRaw*0.08;
+  const transient=Math.max(0,bassRaw-bassFloor);
+  beatStrength=Math.max(transient*2.4,Math.max(0,bassRaw-lastBass)*1.6,beatStrength*0.88);
+  bass=bass*0.72+bassRaw*0.28;
+  mid=mid*0.72+midRaw*0.28;
+  treble=treble*0.72+trebleRaw*0.28;
+  beat=beatStrength>0.18;
+  lastBass=bassRaw;
   // Draw waveform
   wfCtx.fillStyle='#111';wfCtx.fillRect(0,0,340,40);
   wfCtx.strokeStyle='rgba(247,147,26,0.6)';wfCtx.lineWidth=1;wfCtx.beginPath();
@@ -1216,7 +1659,7 @@ function updateAudio(){
   wfCtx.stroke();
   // Bass bar
   wfCtx.fillStyle=beat?'#f7931a':'rgba(247,147,26,0.3)';
-  wfCtx.fillRect(0,58,bass*340,2);
+  wfCtx.fillRect(0,58,Math.min(1,bass+beatStrength*0.25)*340,2);
   // Spectrum
   if(freqData){
     spCtx.fillStyle='#111';spCtx.fillRect(0,0,340,40);
@@ -1226,6 +1669,10 @@ function updateAudio(){
       spCtx.fillStyle=`hsl(${30+i/bars*120},80%,${30+v*40}%)`;
       spCtx.fillRect(i*bw,40-h,bw-1,h)}
   }
+  document.getElementById('aud-bass').textContent='BASS '+bass.toFixed(2);
+  document.getElementById('aud-mid').textContent='MID '+mid.toFixed(2);
+  document.getElementById('aud-high').textContent='HIGH '+treble.toFixed(2);
+  document.getElementById('aud-beat').textContent='BEAT '+Math.min(1,beatStrength).toFixed(2);
 }
 
 // ─── FX state (shared with fullscreen via localStorage) ───
@@ -1272,6 +1719,8 @@ function saveFx(){
   localStorage.setItem('zapviz_hues',JSON.stringify(activeHues));
   const hSpd=document.getElementById('hue-speed');
   if(hSpd){localStorage.setItem('zapviz_huespeed',hSpd.value);const v=document.getElementById('hue-speed-v');if(v)v.textContent=hSpd.value}
+  const hBass=document.getElementById('hue-bass');
+  if(hBass){localStorage.setItem('zapviz_huebass',hBass.value);const v=document.getElementById('hue-bass-v');if(v)v.textContent=hBass.value}
 }
 // Restore saved state on load
 try{const sf=JSON.parse(localStorage.getItem('zapviz_fx'));if(sf)Object.assign(fx,sf)}catch{}
@@ -1290,7 +1739,9 @@ fxKeys.forEach(k=>{
 {const s=localStorage.getItem('zapviz_apspeed');if(s){document.getElementById('ap-speed').value=s;document.getElementById('ap-speed-v').value=s+'s'}}
 try{const sh=JSON.parse(localStorage.getItem('zapviz_hues'));if(sh&&sh.length===HUE_COUNT)sh.forEach((v,i)=>{activeHues[i]=v})}catch{}
 {const hs=localStorage.getItem('zapviz_huespeed');if(hs){document.getElementById('hue-speed').value=hs;document.getElementById('hue-speed-v').textContent=hs}}
+{const hb=localStorage.getItem('zapviz_huebass');if(hb){document.getElementById('hue-bass').value=hb;document.getElementById('hue-bass-v').textContent=hb}}
 buildColorWheel();
+syncFxUi();
 
 // Audio viz loop (lightweight, no canvas frame rendering)
 function vizLoop(){updateAudio();requestAnimationFrame(vizLoop)}
@@ -1298,6 +1749,87 @@ vizLoop();
 
 // ─── Controls ───
 function gv(id){return document.getElementById(id).value}
+function setVal(id,raw,scale,digits){
+  document.getElementById(id).value=Math.round(raw*scale);
+  document.getElementById(id+'-v').value=raw.toFixed(digits);
+}
+function syncFxUi(){
+  Object.keys(fx).forEach(k=>{
+    const btn=document.getElementById('mt-'+k);
+    if(btn)btn.classList.toggle('on',!!fx[k]);
+  });
+  fxKeys.forEach(k=>{
+    const sl=document.getElementById('mp-'+k);
+    if(sl){sl.value=fxp[k];const v=document.getElementById('mv-'+k);if(v)v.textContent=fxp[k]}
+    const mn=document.getElementById('mn-'+k);if(mn)mn.value=fxMin[k];
+    const mx=document.getElementById('mx-'+k);if(mx)mx.value=fxMax[k];
+  });
+  document.getElementById('auto-mode').classList.toggle('on',autoMode);
+  document.getElementById('fxmix-v').value=document.getElementById('fxmix').value+'%';
+}
+
+function applyPreset(name){
+  const presets={
+    speed:{
+      label:'Speed',
+      feed:{feedback:0.48,noise:0.006,guidance:1.00,delta:0.35},
+      fxmix:35,auto:false,
+      toggles:{pulse:true,flash:false,hue:false,shake:false,bloom:true,wave:false,vignette:true,strobe:false,mirror:false,invert:false},
+      power:{pulse:35,flash:20,hue:0,shake:20,bloom:35,wave:20,vignette:55,strobe:15,invert:20},
+      min:{pulse:6,flash:0,shake:0,bloom:18,wave:0,vignette:40,strobe:0,invert:0},
+      max:{pulse:48,flash:28,shake:30,bloom:48,wave:30,vignette:65,strobe:18,invert:24},
+      hues:[false,false,false,true,true,true,false,false,false,false,false,false,false,false,false,false]
+    },
+    balanced:{
+      label:'Balanced',
+      feed:{feedback:0.60,noise:0.015,guidance:1.20,delta:0.50},
+      fxmix:60,auto:false,
+      toggles:{pulse:true,flash:true,hue:false,shake:false,bloom:true,wave:true,vignette:true,strobe:false,mirror:false,invert:false},
+      power:{pulse:50,flash:30,hue:0,shake:40,bloom:50,wave:60,vignette:70,strobe:35,invert:40},
+      min:{pulse:12,flash:6,shake:0,bloom:20,wave:20,vignette:30,strobe:10,invert:25},
+      max:{pulse:78,flash:58,shake:70,bloom:80,wave:90,vignette:100,strobe:60,invert:70},
+      hues:[false,false,true,true,true,false,false,false,false,false,false,false,false,false,false,false]
+    },
+    music:{
+      label:'Music Video',
+      feed:{feedback:0.63,noise:0.02,guidance:1.10,delta:0.55},
+      fxmix:82,auto:true,
+      toggles:{pulse:true,flash:true,hue:true,shake:true,bloom:true,wave:true,vignette:true,strobe:false,mirror:false,invert:false},
+      power:{pulse:68,flash:48,hue:0,shake:62,bloom:58,wave:78,vignette:64,strobe:42,invert:36},
+      min:{pulse:28,flash:14,shake:8,bloom:32,wave:40,vignette:24,strobe:10,invert:18},
+      max:{pulse:92,flash:72,shake:90,bloom:88,wave:100,vignette:82,strobe:55,invert:58},
+      hues:new Array(16).fill(true)
+    },
+    lock:{
+      label:'Seed Lock',
+      feed:{feedback:0.35,noise:0.0,guidance:1.00,delta:0.40},
+      fxmix:28,auto:false,
+      toggles:{pulse:true,flash:false,hue:false,shake:false,bloom:false,wave:false,vignette:true,strobe:false,mirror:false,invert:false},
+      power:{pulse:24,flash:15,hue:0,shake:10,bloom:18,wave:18,vignette:76,strobe:10,invert:10},
+      min:{pulse:4,flash:0,shake:0,bloom:0,wave:0,vignette:55,strobe:0,invert:0},
+      max:{pulse:30,flash:18,shake:16,bloom:20,wave:18,vignette:92,strobe:12,invert:16},
+      hues:new Array(16).fill(false)
+    }
+  };
+  const preset=presets[name];
+  if(!preset)return;
+  setVal('fb',preset.feed.feedback,100,2);
+  setVal('ns',preset.feed.noise,1000,3);
+  setVal('gs',preset.feed.guidance,100,2);
+  setVal('dt',preset.feed.delta,100,2);
+  document.getElementById('fxmix').value=preset.fxmix;
+  Object.assign(fx,preset.toggles);
+  Object.assign(fxp,preset.power);
+  Object.assign(fxMin,preset.min||{});
+  Object.assign(fxMax,preset.max||{});
+  activeHues.splice(0,activeHues.length,...preset.hues);
+  autoMode=!!preset.auto;
+  refreshDots();
+  syncFxUi();
+  saveFx();
+  lv();
+  document.getElementById('zap-result').textContent='Preset: '+preset.label;
+}
 
 async function zap(){
   const p=gv('pr'),theme=gv('theme');if(!p)return;
@@ -1307,7 +1839,6 @@ async function zap(){
   const d=await r.json();
   document.getElementById('zap-result').textContent=(d.seed==='api'?'[FLUX] ':'')+( d.prompt||d.reason||'error');
   document.getElementById('pr').value='';
-  loadGallery();
 }
 
 function lv(){
@@ -1360,9 +1891,27 @@ async function setPrefix(){
   document.getElementById('zap-result').textContent=p?'Prefix: '+p:'Prefix cleared';
 }
 
-async function show600(){
-  localStorage.setItem('zapviz_logo','show');
-  document.getElementById('zap-result').textContent='600B logo triggered';
+async function loadStyle(){
+  try{const r=await fetch('/api/prompt_style');const d=await r.json();
+    document.getElementById('style-rules').value=d.style||'';
+    document.getElementById('content-filter').checked=!!d.filter}catch{}}
+async function saveStyle(){
+  const style=document.getElementById('style-rules').value;
+  const filter=document.getElementById('content-filter').checked;
+  try{await fetch('/api/prompt_style',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({style,filter})});
+    document.getElementById('zap-result').textContent='Style rules saved'+(filter?' (filter ON)':'')}catch{}}
+loadStyle();
+
+async function logo600prompt(){
+  document.getElementById('zap-result').textContent='Sending 600B logo as seed...';
+  try{await fetch('/api/logo',{method:'POST'});
+    document.getElementById('zap-result').textContent='600B logo sent as prompt image'}
+  catch(e){document.getElementById('zap-result').textContent='error: '+e.message}
+}
+function logo600overlay(){
+  localStorage.setItem('zapviz_logo','overlay');
+  document.getElementById('zap-result').textContent='600B overlay triggered (60s)';
 }
 
 async function sdOverride(){
@@ -1371,34 +1920,75 @@ async function sdOverride(){
   document.getElementById('zap-result').textContent='SD: '+p;
 }
 
-async function saveFrame(){await fetch('/api/save_frame',{method:'POST'});loadGallery()}
+async function saveFrame(){await fetch('/api/save_frame',{method:'POST'});
+  document.getElementById('zap-result').textContent='Frame saved to gallery';pvLoadGallery()}
 
-let galSelected=new Set(),galActive='';
-async function loadGallery(){
-  const r=await fetch('/api/gallery');const d=await r.json();
-  const g=document.getElementById('gal');g.innerHTML='';galSelected.clear();
-  d.gallery.slice().reverse().forEach(e=>{
-    const wrap=document.createElement('div');wrap.className='gal-item';
-    const i=document.createElement('img');
-    i.src='/gallery/'+e.filename;i.title=e.prompt||e.filename;
-    if(e.filename===galActive)i.classList.add('active');
-    i.onclick=async()=>{
-      await fetch('/api/replay',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({filename:e.filename})});
-      galActive=e.filename;
-      g.querySelectorAll('img').forEach(im=>im.classList.remove('active'));
-      i.classList.add('active');
-      document.getElementById('zap-result').textContent='Replay: '+(e.prompt||e.filename)};
-    const x=document.createElement('button');x.className='gal-x';x.textContent='x';
-    x.onclick=(ev)=>{ev.stopPropagation();
-      if(galSelected.has(e.filename)){galSelected.delete(e.filename);wrap.style.opacity='1'}
-      else{galSelected.add(e.filename);wrap.style.opacity='0.4'}};
-    wrap.appendChild(i);wrap.appendChild(x);g.appendChild(wrap)})
+// ─── Preview gallery browsing ───
+let _pvGallery=[],_pvIdx=-1;
+window._pvBrowsing=false;
+let _activeBuildFilename='';
+
+async function pvLoadGallery(){
+  try{const r=await fetch('/api/gallery');const d=await r.json();
+    _pvGallery=(d.gallery||[]).slice().reverse()}catch{}}
+pvLoadGallery();setInterval(pvLoadGallery,10000);
+
+function setPreviewFromEntry(entry,label){
+  const img=document.getElementById('live-preview');
+  const promptEl=document.getElementById('live-prompt');
+  const counterEl=document.getElementById('pv-counter');
+  if(entry&&entry.filename){
+    img.src='/gallery/'+entry.filename;
+    promptEl.textContent=entry.prompt||entry.raw_prompt||entry.filename;
+    counterEl.textContent=label||'active';
+    _activeBuildFilename=entry.filename;
+  } else {
+    img.src='/test_images/black.png';
+    promptEl.textContent='No active gallery build';
+    counterEl.textContent='idle';
+    _activeBuildFilename='';
+  }
 }
-async function delSelected(){
-  if(!galSelected.size)return;
-  for(const f of galSelected){
-    await fetch('/api/gallery/delete',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({filename:f})})}
-  loadGallery()
+
+async function pollActiveBuild(){
+  if(window._pvBrowsing)return;
+  try{
+    const r=await fetch('/api/active_build');
+    const d=await r.json();
+    const entry=d.entry||null;
+    if(entry&&entry.filename===_activeBuildFilename)return;
+    setPreviewFromEntry(entry,'active');
+  }catch{}
+}
+
+function pvShowIdx(){
+  if(!_pvGallery.length)return;
+  if(_pvIdx<0)_pvIdx=_pvGallery.length-1;
+  if(_pvIdx>=_pvGallery.length)_pvIdx=0;
+  const e=_pvGallery[_pvIdx];
+  setPreviewFromEntry(e,(_pvIdx+1)+'/'+_pvGallery.length);
+  window._pvBrowsing=true;
+}
+function pvNext(){pvLoadGallery().then(()=>{_pvIdx++;pvShowIdx()})}
+function pvPrev(){pvLoadGallery().then(()=>{_pvIdx--;pvShowIdx()})}
+function pvLive(){window._pvBrowsing=false;_pvIdx=-1;pollActiveBuild()}
+async function pvReplay(){
+  if(!window._pvBrowsing||!_pvGallery[_pvIdx])return;
+  const e=_pvGallery[_pvIdx];
+  await fetch('/api/replay',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({filename:e.filename})});
+  document.getElementById('zap-result').textContent='Replay: '+(e.prompt||e.filename);
+  pvLive();
+}
+async function pvDelete(){
+  if(!window._pvBrowsing||!_pvGallery[_pvIdx])return;
+  const e=_pvGallery[_pvIdx];
+  if(!confirm('Delete '+e.filename+'?'))return;
+  await fetch('/api/gallery/delete',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({filename:e.filename})});
+  await pvLoadGallery();
+  if(_pvIdx>=_pvGallery.length)_pvIdx=_pvGallery.length-1;
+  if(_pvGallery.length)pvShowIdx();else pvLive();
 }
 
 async function poll(){try{
@@ -1407,9 +1997,6 @@ async function poll(){try{
     const fpsText=(d.fps||0)+' FPS';
     document.getElementById('nav-fps').textContent=fpsText;
     document.getElementById('nav-fps').style.color='#0a0';
-    // Connect MJPEG
-    if(!si.src.includes('/stream')){si.src=DS+'/stream';
-      si.onerror=()=>{setTimeout(()=>{si.src='';setTimeout(()=>{si.src=DS+'/stream'},1000)},2000)}}
     // Live slider sync
     document.getElementById('fb').value=Math.round((d.feedback||0.6)*100);
     document.getElementById('ns').value=Math.round((d.noise||0.015)*1000);
@@ -1438,11 +2025,27 @@ document.getElementById('sdpr').addEventListener('keydown',e=>{if(e.key==='Enter
 document.getElementById('neg').addEventListener('keydown',e=>{if(e.key==='Enter')setNeg()});
 
 // ─── Docker + System ───
+async function reloadServer(){
+  if(!confirm('Reload Python server? UI will reconnect in ~3s.'))return;
+  try{await fetch('/api/reload',{method:'POST'})}catch{}
+  document.getElementById('model-status').textContent='Server restarting...';
+  document.getElementById('model-status').style.color='var(--o)';
+  // Poll until server is back
+  const check=setInterval(async()=>{
+    try{const r=await fetch('/api/stream_status');if(r.ok){
+      clearInterval(check);location.reload()}}catch{}
+  },2000);
+}
 async function dockerCmd(action){
   document.getElementById('sys-docker').textContent=action+'ing...';
   try{const r=await fetch('/api/docker/'+action,{method:'POST'});const d=await r.json();
     pollDocker()}
   catch(e){document.getElementById('sys-docker').textContent='error'}
+}
+async function killContainer(name){
+  if(!confirm('Kill and remove container "'+name+'"?'))return;
+  try{await fetch('/api/docker/kill',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({name})});pollDocker()}catch{}
 }
 async function pollDocker(){
   try{const r=await fetch('/api/docker/status');const d=await r.json();
@@ -1450,54 +2053,70 @@ async function pollDocker(){
     document.getElementById('sys-docker').textContent=s;
     document.getElementById('sys-docker').style.color=s==='running'?'#0a0':'#a00';
     document.getElementById('nav-docker').textContent=s==='running'?'Docker OK':'Docker OFF';
-    document.getElementById('nav-docker').style.color=s==='running'?'#0a0':'#a00'}catch{}}
+    document.getElementById('nav-docker').style.color=s==='running'?'#0a0':'#a00'}catch{}
+  // Container list
+  try{const r=await fetch('/api/docker/containers');const d=await r.json();
+    const el=document.getElementById('docker-list');
+    if(!d.containers||!d.containers.length){el.innerHTML='<span style="color:#555">No containers</span>';return}
+    el.innerHTML='';d.containers.forEach(c=>{
+      const up=c.status.toLowerCase().startsWith('up');
+      const row=document.createElement('div');row.style.cssText='display:flex;align-items:center;gap:6px;padding:2px 0';
+      row.innerHTML='<span style="color:'+(up?'#0a0':'#a00')+'">●</span>'+
+        '<span style="flex:1;color:var(--t)">'+c.name+'</span>'+
+        '<span style="color:#555;font-size:.55rem">'+c.status+'</span>';
+      const kb=document.createElement('button');kb.className='bd';kb.textContent='Kill';
+      kb.style.cssText='font-size:.5rem;padding:0 4px;line-height:1.4';
+      kb.onclick=()=>killContainer(c.name);
+      row.appendChild(kb);el.appendChild(row)})}catch{}}
 async function pollModel(){
   try{const r=await fetch('/api/current_model');const d=await r.json();
     document.getElementById('nav-model').textContent=d.label||'--';
     document.getElementById('sys-model').textContent=d.label||'--'}catch{}}
 
-// ─── Gallery Automode ───
-let galAutoTimer=null;
-function toggleGalAuto(){
-  if(document.getElementById('gal-auto').checked){
-    runGalAuto();
-  } else {clearTimeout(galAutoTimer);galAutoTimer=null}
-}
-async function runGalAuto(){
-  if(!document.getElementById('gal-auto').checked)return;
-  try{const r=await fetch('/api/gallery');const d=await r.json();
-    if(d.gallery.length){
-      const e=d.gallery[Math.floor(Math.random()*d.gallery.length)];
-      await fetch('/api/replay',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({filename:e.filename})});
-      galActive=e.filename;loadGallery();
-      document.getElementById('zap-result').textContent='Auto: '+(e.prompt||e.filename)}}catch{}
-  const sec=parseInt(document.getElementById('gal-sec').value)||30;
-  galAutoTimer=setTimeout(runGalAuto,sec*1000);
-}
-
 // ─── Prompt Drift Toggle ───
 function toggleDrift(){
   const on=document.getElementById('drift-on').checked;
   const sec=parseInt(document.getElementById('drift-sec').value)||60;
+  // Sync the other drift UI
+  const d2=document.getElementById('drift-on2');if(d2)d2.checked=on;
+  const s2=document.getElementById('drift-sec2');if(s2)s2.value=sec;
+  fetch('/api/drift',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({enabled:on,interval:sec})}).catch(()=>{});
+}
+function toggleDrift2(){
+  const on=document.getElementById('drift-on2').checked;
+  const sec=parseInt(document.getElementById('drift-sec2').value)||60;
+  // Sync the other drift UI
+  const d1=document.getElementById('drift-on');if(d1)d1.checked=on;
+  const s1=document.getElementById('drift-sec');if(s1)s1.value=sec;
   fetch('/api/drift',{method:'POST',headers:{'Content-Type':'application/json'},
     body:JSON.stringify({enabled:on,interval:sec})}).catch(()=>{});
 }
 
 async function loadModels(){
   try{const r=await fetch('/api/models');const d=await r.json();
-    const c=document.getElementById('model-btns');c.innerHTML='';
-    Object.entries(d.models).forEach(([k,label])=>{
-      const b=document.createElement('button');b.className='bs';b.textContent=label.split('(')[0].trim();
-      b.title=label;b.onclick=()=>switchModel(k);c.appendChild(b)})}catch{}}
+    const cur=await fetch('/api/current_model').then(r=>r.json()).catch(()=>({}));
+    const sel=document.getElementById('model-select');
+    sel.innerHTML='<option value="">-- select model --</option>';
+    Object.entries(d.models).forEach(([k,info])=>{
+      const label=typeof info==='string'?info:info.label;
+      const ok=typeof info==='object'?info.downloaded:true;
+      const opt=document.createElement('option');opt.value=k;
+      opt.textContent=label+(ok?'':' [not downloaded]');
+      if(cur.label===label){opt.selected=true;opt.textContent='● '+label}
+      if(!ok)opt.style.color='#666';
+      sel.appendChild(opt)})}catch{}}
 
-async function switchModel(name){
+function switchSelectedModel(){
+  const sel=document.getElementById('model-select');
+  const name=sel.value;if(!name)return;
   const el=document.getElementById('model-status');
   el.textContent='Switching... (TensorRT ~2-5 min)';el.style.color='var(--o)';
-  try{const r=await fetch('/api/docker/switch_model',{method:'POST',headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({model:name})});const d=await r.json();
+  fetch('/api/docker/switch_model',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({model:name})}).then(r=>r.json()).then(d=>{
     el.textContent=d.status==='switching'?'Building: '+d.label:d.reason||d.detail||d.status;
-    if(d.label)document.getElementById('nav-model').textContent=d.label+' (building...)'}
-  catch(e){el.textContent='error: '+e.message}
+    if(d.label)document.getElementById('nav-model').textContent=d.label+' (building...)'
+  }).catch(e=>{el.textContent='error: '+e.message});
 }
 
 function openBeamer(w,h){
@@ -1534,7 +2153,8 @@ async function pollPayments(){
 // Load prefix on startup
 fetch('/api/sd_prefix').then(r=>r.json()).then(d=>{if(d.prefix)document.getElementById('sdpfx').value=d.prefix}).catch(()=>{});
 
-setInterval(poll,2000);poll();loadGallery();
+setInterval(poll,2000);poll();
+setInterval(pollActiveBuild,2000);pollActiveBuild();
 setInterval(pollPayments,5000);pollPayments();
 setInterval(pollDocker,5000);pollDocker();
 setInterval(pollModel,10000);pollModel();loadModels();
@@ -1553,12 +2173,13 @@ body:hover{cursor:default}
 /* Ambilight: blurred copy behind */
 #bg{position:fixed;top:-10%;left:-10%;width:120%;height:120%;object-fit:cover;
   filter:blur(60px) brightness(0.4) saturate(1.8);z-index:0;
-  transition:filter 0.3s ease-out}
+  transition:filter 0.3s ease-out;will-change:filter,opacity}
 
 /* Center image — smooth transitions on ALL properties */
 #main{position:fixed;top:50%;left:50%;transform:translate(-50%,-50%);
   height:92vh;width:auto;max-width:92vh;object-fit:contain;z-index:1;
-  transition:filter 0.15s ease-out,transform 0.12s ease-out,left 0.1s ease-out,top 0.1s ease-out}
+  transition:filter 0.15s ease-out,transform 0.12s ease-out,left 0.1s ease-out,top 0.1s ease-out;
+  will-change:transform,filter,left,top}
 
 /* Vignette overlay */
 #vignette{position:fixed;top:0;left:0;width:100%;height:100%;z-index:2;pointer-events:none;
@@ -1589,11 +2210,11 @@ body:hover #hud{opacity:1}
 <div id="flash"></div>
 <canvas id="wave" width="1920" height="720"></canvas>
 <img id="logo600" src="/test_images/default.png" style="position:fixed;bottom:16px;left:16px;width:180px;height:180px;z-index:6;opacity:0.5;border-radius:50%;transition:all 1s">
-<div id="logo-takeover" style="position:fixed;top:0;left:0;width:100%;height:100%;z-index:20;display:none;background:#000;align-items:center;justify-content:center">
-  <img src="/test_images/default.png" style="width:50vh;height:50vh;animation:logoPulse 2s ease-in-out infinite">
+<div id="logo-overlay" style="position:fixed;top:0;left:0;width:100%;height:100%;z-index:15;pointer-events:none;display:none;align-items:center;justify-content:center">
+  <img src="/test_images/default.png" style="width:45vh;height:45vh;animation:logoPulse 2s ease-in-out infinite;filter:drop-shadow(0 0 40px rgba(247,147,26,0.6))">
 </div>
-<style>#logo-takeover{display:none}#logo-takeover.show{display:flex}
-@keyframes logoPulse{0%,100%{transform:scale(1);opacity:0.9}50%{transform:scale(1.05);opacity:1}}</style>
+<style>#logo-overlay{display:none}#logo-overlay.show{display:flex}
+@keyframes logoPulse{0%,100%{transform:scale(1);opacity:0.7}50%{transform:scale(1.08);opacity:0.95}}</style>
 <!-- Zap overlay: lightning bolt + text -->
 <div id="zap-overlay" style="position:fixed;top:0;left:0;width:100%;height:100%;z-index:15;pointer-events:none;display:none;align-items:center;justify-content:center;flex-direction:column">
   <svg id="zap-bolt" viewBox="0 0 200 800" style="position:absolute;top:-5%;left:50%;transform:translateX(-50%);width:30vw;height:110vh;z-index:0;opacity:0">
@@ -1636,11 +2257,12 @@ const main=document.getElementById('main'),bg=document.getElementById('bg');
 const flash=document.getElementById('flash');
 const waveCv=document.getElementById('wave'),wCtx=waveCv.getContext('2d');
 let currentPrompt='';
+let bgRefreshTimer=null;
 
 // Audio
 let audioCtx=null,analyser=null,audioOn=false;
 let freqData=null,timeData=null;
-let bass=0,mid=0,treble=0,beat=false,lastBass=0;
+let bass=0,mid=0,treble=0,beat=false,lastBass=0,beatStrength=0,bassFloor=0;
 
 // FX from control page
 let fx;try{fx=JSON.parse(localStorage.getItem('zapviz_fx'))}catch{}
@@ -1655,6 +2277,7 @@ let autoMode=localStorage.getItem('zapviz_auto')==='1';
 let apSpeed=parseInt(localStorage.getItem('zapviz_apspeed'))||25;
 let activeHues=new Array(16).fill(false);
 let hueSpeed=5;
+let hueBass=0;
 let mix=(parseInt(localStorage.getItem('zapviz_fxmix'))||60)/100;
 setInterval(()=>{try{const f=JSON.parse(localStorage.getItem('zapviz_fx'));if(f)Object.assign(fx,f);
   const p=JSON.parse(localStorage.getItem('zapviz_fxp'));if(p)Object.assign(fxp,p);
@@ -1664,6 +2287,7 @@ setInterval(()=>{try{const f=JSON.parse(localStorage.getItem('zapviz_fx'));if(f)
   apSpeed=parseInt(localStorage.getItem('zapviz_apspeed'))||25;
   try{const ah=JSON.parse(localStorage.getItem('zapviz_hues'));if(ah&&ah.length===16)activeHues=ah}catch{}
   hueSpeed=parseInt(localStorage.getItem('zapviz_huespeed'))||5;
+  hueBass=parseInt(localStorage.getItem('zapviz_huebass'))||0;
   mix=(parseInt(localStorage.getItem('zapviz_fxmix'))||60)/100}catch{}},1000);
 
 // Auto-mode: compute current value for a param by drifting between min/max using audio + time
@@ -1680,12 +2304,17 @@ function autoVal(key,audioLevel,t){
   return mn+(mx-mn)*blend;
 }
 
+function ensureBackgroundRefresh(){
+  if(bgRefreshTimer)return;
+  const refresh=()=>{bg.src='/frame?t='+Date.now()};
+  refresh();
+  bgRefreshTimer=setInterval(refresh,1200);
+}
+
 // Apply FX toggles to CSS
 setInterval(()=>{
   const vig=document.getElementById('vignette');const _vt=Date.now()/1000;
   if(fx.vignette){vig.style.display='block';vig.style.opacity=autoVal('vignette',0.5,_vt)/100}else{vig.style.display='none'}
-  // Mirror via CSS
-  main.style.transform=fx.mirror?'translate(-50%,-50%) scaleX(-1)':'translate(-50%,-50%)';
 },500);
 
 // Beamer resolution
@@ -1705,20 +2334,35 @@ function startAudio(){
 }
 
 function audioLoop(){
-  if(!audioOn||!analyser){requestAnimationFrame(audioLoop);return}
-  analyser.getByteFrequencyData(freqData);
-  analyser.getByteTimeDomainData(timeData);
-  const avg=(a,s,e)=>{let v=0;for(let i=s;i<e;i++)v+=a[i];return v/((e-s)*255)};
-  bass=avg(freqData,0,8);mid=avg(freqData,8,40);treble=avg(freqData,40,80);
-  beat=bass>0.5&&bass-lastBass>0.1;lastBass=bass;
+  if(audioOn&&analyser){
+    analyser.getByteFrequencyData(freqData);
+    analyser.getByteTimeDomainData(timeData);
+    const avg=(a,s,e)=>{let v=0;for(let i=s;i<e;i++)v+=a[i];return v/((e-s)*255)};
+    const bassRaw=avg(freqData,0,8),midRaw=avg(freqData,8,40),trebleRaw=avg(freqData,40,80);
+    bassFloor=bassFloor*0.92+bassRaw*0.08;
+    const transient=Math.max(0,bassRaw-bassFloor);
+    beatStrength=Math.max(transient*2.4,Math.max(0,bassRaw-lastBass)*1.6,beatStrength*0.88);
+    bass=bass*0.72+bassRaw*0.28;
+    mid=mid*0.72+midRaw*0.28;
+    treble=treble*0.72+trebleRaw*0.28;
+    beat=beatStrength>0.18;
+    lastBass=bassRaw;
+  } else {
+    beat=false;
+    beatStrength*=0.94;
+    bass*=0.96;
+    mid*=0.96;
+    treble*=0.96;
+  }
 
   // ─── Effects (work with AND without audio, time-based fallback) ───
   const t=Date.now()/1000;
   // Use audio values or organic time-based simulation
-  const bVal=audioOn?bass:0.25+0.2*Math.sin(t*0.7)+0.1*Math.sin(t*1.9);
+  const bVal=audioOn?Math.min(1,bass+beatStrength*0.2):0.25+0.2*Math.sin(t*0.7)+0.1*Math.sin(t*1.9);
   const mVal=audioOn?mid:0.3+0.15*Math.sin(t*0.4)+0.08*Math.sin(t*1.1);
   const tVal=audioOn?treble:0.2+0.1*Math.sin(t*1.3)+0.05*Math.sin(t*2.7);
-  const bBeat=audioOn?beat:(Math.sin(t*2.2)+Math.sin(t*3.1))>1.7;
+  const drive=audioOn?Math.min(1,(bass*0.55+mid*0.3+treble*0.15)+beatStrength*0.25):Math.max(bVal,mVal*0.8);
+  const bBeat=audioOn?beatStrength>0.18:(Math.sin(t*2.2)+Math.sin(t*3.1))>1.7;
 
   // Auto-mode resolves current values per-param
   const _p=autoVal('pulse',bVal,t);
@@ -1746,37 +2390,39 @@ function audioLoop(){
 
   // Pulse: scale image — 0-100 maps to 0-0.10 scale add
   const pAmt=_p/1000;
-  const sc=fx.pulse?(1+bVal*pAmt*mix):1;
+  const sc=fx.pulse?(1+Math.max(bVal,beatStrength)*pAmt*mix):1;
   const tx=fx.mirror?'scaleX(-1)':'';
   main.style.transform='translate(-50%,-50%) scale('+sc+') '+tx;
 
   // Shake: jitter position — 0-100 maps to 0-24 px
-  if(fx.shake&&bVal>0.25){
+  if(fx.shake&&drive>0.22){
     const shAmt=_sh/100*24;
-    const dx=Math.round((Math.random()-0.5)*bVal*shAmt*mix);
-    const dy=Math.round((Math.random()-0.5)*bVal*(shAmt*0.8)*mix);
+    const dx=Math.round((Math.random()-0.5)*drive*shAmt*mix);
+    const dy=Math.round((Math.random()-0.5)*drive*(shAmt*0.8)*mix);
     main.style.left='calc(50% + '+dx+'px)';main.style.top='calc(50% + '+dy+'px)';
   } else {main.style.left='50%';main.style.top='50%'}
 
   // Beat flash — 0-100 maps to 0-0.4 opacity
-  if(fx.flash&&bBeat){const flOp=_fl/250*mix;
+  if(fx.flash&&bBeat){const flOp=_fl/250*mix*(0.6+Math.min(1,beatStrength));
     flash.style.background='rgba(247,147,26,'+flOp+')';
     setTimeout(()=>{flash.style.background='transparent'},80)}
 
   // Strobe — 0-100 maps to 0-0.5 opacity
-  if(fx.strobe&&bBeat){const stOp=_st/200*mix;
+  if(fx.strobe&&bBeat){const stOp=_st/200*mix*(0.55+Math.min(1,beatStrength));
     flash.style.background='rgba(255,255,255,'+stOp+')';
     setTimeout(()=>{flash.style.background='transparent'},50)}
 
   // Color shift via CSS filter
   let filters=[];
-  if(fx.hue&&_activeIdxs.length>0)filters.push('hue-rotate('+_hu+'deg)');
-  if(fx.bloom){const blAmt=_bl/100*0.6;filters.push('brightness('+(1+tVal*blAmt*mix)+')')}
+  // hueBass slider: 0=always on, 1-100=bass threshold (higher=more sensitive)
+  const hueActive=fx.hue&&_activeIdxs.length>0&&(hueBass===0||Math.max(bVal,beatStrength)>(1-hueBass/100));
+  if(hueActive)filters.push('hue-rotate('+_hu+'deg)');
+  if(fx.bloom){const blAmt=_bl/100*0.6;filters.push('brightness('+(1+drive*blAmt*mix)+')')}
   if(fx.invert){const invThr=_inv/100;if(bVal>invThr)filters.push('invert(1)')}
   main.style.filter=filters.length?filters.join(' '):'none';
 
   // Ambilight glow intensity
-  bg.style.filter='blur(60px) brightness('+(0.3+bVal*0.3*mix)+') saturate('+(1.5+bVal*mix)+')';
+  bg.style.filter='blur(60px) brightness('+(0.28+drive*0.34*mix)+') saturate('+(1.4+drive*mix)+')';
 
   // Waveform (audio or sine wave fallback)
   if(fx.wave){
@@ -1784,7 +2430,7 @@ function audioLoop(){
     waveCv.style.display='block';
     wCtx.clearRect(0,0,cw,ch);
     // Multiple layered waves for depth
-    const wAmp=autoVal('wave',bVal,t)/100;  // 0-1 wave amplitude scale
+    const wAmp=autoVal('wave',drive,t)/100;  // 0-1 wave amplitude scale
     const layers=[
       {color:'rgba(247,147,26,'+0.4*mix*wAmp+')',width:3,speed:3,amp:0.35*wAmp,freq:0.08},
       {color:'rgba(247,100,0,'+0.2*mix*wAmp+')',width:2,speed:2,amp:0.25*wAmp,freq:0.12},
@@ -1794,13 +2440,13 @@ function audioLoop(){
       wCtx.strokeStyle=l.color;wCtx.lineWidth=l.width;wCtx.beginPath();
       if(audioOn&&timeData){
         for(let i=0;i<timeData.length;i++){const x=i/timeData.length*cw;
-          const y=ch/2+(timeData[i]-128)/128*ch*l.amp*(1+bVal*0.5);
+          const y=ch/2+(timeData[i]-128)/128*ch*l.amp*(1+drive*0.6);
           i===0?wCtx.moveTo(x,y):wCtx.lineTo(x,y)}
       } else {
         const pts=300;
         for(let i=0;i<pts;i++){const x=i/pts*cw;
           const y=ch/2
-            +Math.sin(t*l.speed+i*l.freq)*ch*l.amp*bVal*3
+            +Math.sin(t*l.speed+i*l.freq)*ch*l.amp*drive*3
             +Math.sin(t*l.speed*0.6+i*l.freq*1.7)*ch*l.amp*0.4;
           i===0?wCtx.moveTo(x,y):wCtx.lineTo(x,y)}
       }
@@ -1813,9 +2459,9 @@ function audioLoop(){
   mix*=(0.8+0.2*Math.sin(t*0.25)+0.1*Math.sin(t*0.67));
   mix=Math.max(0.2,Math.min(1.0,mix));
 
-  // Autopilot: curated effect presets that cycle at configurable speed
+  // Autopilot: curated effect presets that cycle at configurable speed (only when AUTO is on)
   if(!window._apNext){window._apNext=t+apSpeed;window._apPreset=0}
-  if(t>window._apNext){
+  if(autoMode&&t>window._apNext){
     const presets=[
       {pulse:true,bloom:true,vignette:true,wave:true,hue:false,shake:false,flash:false,strobe:false,mirror:false,invert:false},
       {pulse:true,bloom:true,vignette:true,wave:true,hue:true,shake:false,flash:true,strobe:false,mirror:false,invert:false},
@@ -1838,13 +2484,26 @@ audioLoop();
 async function poll(){try{
   const r=await fetch('/api/stream_status');const d=await r.json();
   if(d.ready){
-    // Connect both img tags to MJPEG stream (browser handles natively, full speed)
+    // Keep one direct MJPEG stream for the foreground only.
     if(!main.src.includes('/stream')){main.src=DS+'/stream';
       main.onerror=()=>{setTimeout(()=>{main.src='';setTimeout(()=>{main.src=DS+'/stream'},1000)},2000)}}
-    if(!bg.src.includes('/stream')){bg.src=DS+'/stream'}
+    ensureBackgroundRefresh();
     document.getElementById('info').textContent=(d.fps||0)+' FPS'+(audioOn?' | Audio ON':' | Click for audio | F=fullscreen');
-    if(d.prompt&&d.prompt!==currentPrompt){currentPrompt=d.prompt;const el=document.getElementById('prompt-display');
-      el.textContent=currentPrompt;el.classList.add('show');setTimeout(()=>el.classList.remove('show'),4000)}
+    if(d.prompt&&d.prompt!==currentPrompt){
+      const isFirst=!currentPrompt;
+      currentPrompt=d.prompt;
+      const el=document.getElementById('prompt-display');
+      el.textContent=currentPrompt;el.classList.add('show');setTimeout(()=>el.classList.remove('show'),4000);
+      // Trigger zap animation only for actual zaps, not gallery replays (debounce 6s)
+      const now=Date.now();
+      if(!isFirst&&d.is_zap&&(!window._lastZapAt||now-window._lastZapAt>6000)){
+        window._lastZapAt=now;
+        fetch('/api/payments').then(r=>r.json()).then(pd=>{
+          const newest=pd.payments&&pd.payments[0];
+          showZapOverlay(newest?newest.sats:21,newest?newest.prompt:currentPrompt);
+        }).catch(()=>showZapOverlay(21,currentPrompt));
+      }
+    }
   }}catch{}}
 poll();setInterval(poll,3000);
 
@@ -1922,27 +2581,22 @@ function showZapOverlay(sats,memo){
   },5000);
 }
 
-// Poll for new zaps (check via localStorage from control page)
-let lastZapCount=0;
-setInterval(()=>{
-  try{const d=JSON.parse(localStorage.getItem('zapviz_lastzap')||'{}');
-    if(d.count&&d.count>lastZapCount){lastZapCount=d.count;showZapOverlay(d.sats,d.memo)}}catch{}
-},2000);
+// Zap animation is now triggered via poll() prompt change detection (is_zap flag)
 
-// 600 logo takeover: every 21 min for 1 min, or triggered manually
-const LOGO_INTERVAL=21*60*1000,LOGO_DURATION=60*1000;
-// Listen for manual trigger from control page
-setInterval(()=>{if(localStorage.getItem('zapviz_logo')==='show'){
-  localStorage.removeItem('zapviz_logo');
-  document.getElementById('logo-takeover').classList.add('show');
-  setTimeout(()=>{document.getElementById('logo-takeover').classList.remove('show')},LOGO_DURATION)}},1000);
-function logoSchedule(){
-  setTimeout(()=>{
-    document.getElementById('logo-takeover').classList.add('show');
-    setTimeout(()=>{document.getElementById('logo-takeover').classList.remove('show');logoSchedule()},LOGO_DURATION);
-  },LOGO_INTERVAL);
+// 600 logo overlay: triggered from control page, blends over stream for 60s
+const LOGO_DURATION=60*1000;
+function showLogoOverlay(){
+  const el=document.getElementById('logo-overlay');
+  el.classList.add('show');
+  setTimeout(()=>{el.classList.remove('show')},LOGO_DURATION);
 }
-logoSchedule();
+// Listen for overlay trigger from control page
+setInterval(()=>{
+  const v=localStorage.getItem('zapviz_logo');
+  if(v){localStorage.removeItem('zapviz_logo');
+    if(v==='overlay')showLogoOverlay();
+  }
+},1000);
 </script></body></html>"""
 
 
