@@ -1,0 +1,13 @@
+{
+  "extensions": [
+    {
+      "id": "zapviz",
+      "name": "ZapViz",
+      "version": "0.1.0",
+      "shortDescription": "Forward paid Lightning prompts to ZapViz visuals",
+      "archive": "",
+      "hash": "",
+      "htmlUrl": "https://github.com/BIMbeamFLX/ZapViz"
+    }
+  ]
+}

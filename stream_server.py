@@ -38,7 +38,11 @@ app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], all
 # ─── State ───
 
 current_prompt = os.environ.get("PROMPT", "bitcoin orange cyberpunk cathedral, digital art")
-negative_prompt = os.environ.get("NEG_PROMPT", "blurry, low quality, deformed, artifacts, noise")
+negative_prompt = os.environ.get(
+    "NEG_PROMPT",
+    "text, letters, words, typography, logo, watermark, signature, blurry, low quality, "
+    "deformed, artifacts, noise",
+)
 base_image: Image.Image | None = None
 current_frame: Image.Image | None = None
 latest_jpeg: bytes = b""
@@ -80,6 +84,8 @@ def init_wrapper():
         vae_kwargs["use_tiny_vae"] = False
 
     lora = os.environ.get("LORA", "latent-consistency/lcm-lora-sdv1-5")
+    if lora.lower() == "none":
+        lora = ""
     lora_kwargs = {"lcm_lora_id": lora} if lora else {}
     print(f"[stream] LoRA: {lora or 'none'}")
 
@@ -90,7 +96,7 @@ def init_wrapper():
         dtype=torch.float16,
         acceleration=accel,
         t_index_list=steps,
-        warmup=10,
+        warmup=int(os.environ.get("WARMUP", "10")),
         use_safety_checker=False,
         cfg_type=cfg,
         **lora_kwargs,

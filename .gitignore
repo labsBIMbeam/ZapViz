@@ -2,9 +2,11 @@
 __pycache__/
 *.pyc
 .ruff_cache/
+.test_tmp/
 *.db
 *.sqlite
 .venv/
+.claude/
 dist/
 node_modules/
 engines/

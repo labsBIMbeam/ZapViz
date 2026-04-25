@@ -5,7 +5,7 @@ from dataclasses import dataclass
 
 from dotenv import load_dotenv
 
-load_dotenv()
+load_dotenv(override=True)
 
 
 @dataclass
@@ -14,7 +14,11 @@ class Settings:
 
     port: int = int(os.getenv("PORT", "5001"))
     host_secret: str = os.getenv("HOST_SECRET", "changeme")
-    stream_url: str = os.getenv("STREAM_URL", "http://localhost:9090")
+    stream_url: str = os.getenv("STREAM_URL", "http://localhost:7860")
+    auto_start_sd: bool = os.getenv("AUTO_START_SD", "true").lower() == "true"
+    visual_api_secret: str = os.getenv("VISUAL_API_SECRET", os.getenv("HOST_SECRET", "changeme"))
+    visual_db_path: str = os.getenv("VISUAL_DB_PATH", "zapviz.sqlite")
+    video_backend: str = os.getenv("VIDEO_BACKEND", "none")  # none | fal | runway | mock
     lnbits_url: str = os.getenv("LNBITS_URL", "")
     lnbits_api_key: str = os.getenv("LNBITS_API_KEY", "")
     lnbits_lnurlp: str = os.getenv("LNBITS_LNURLP", "")
@@ -30,7 +34,8 @@ class Settings:
     together_api_key: str = os.getenv("TOGETHER_API_KEY", "")
 
     # Prompt enhancement
-    prompt_backend: str = os.getenv("PROMPT_BACKEND", "ollama")  # ollama | groq | none
+    prompt_backend: str = os.getenv("PROMPT_BACKEND", "fal")  # fal | ollama | groq | none
+    fal_llm_model: str = os.getenv("FAL_LLM_MODEL", "google/gemini-2.5-flash")
     ollama_url: str = os.getenv("OLLAMA_URL", "http://localhost:11434")
     ollama_model: str = os.getenv("OLLAMA_MODEL", "qwen2.5:7b")
     groq_api_key: str = os.getenv("GROQ_API_KEY", "")
@@ -42,6 +47,9 @@ class Settings:
     )
     docker_stream_server: str = os.getenv(
         "DOCKER_STREAM_SERVER", "/mnt/g/Github/ZapViz/stream_server.py"
+    )
+    docker_engines_cache: str = os.getenv(
+        "DOCKER_ENGINES_CACHE", "/mnt/g/Tools/StreamDiffusion/engines"
     )
 
     def __post_init__(self):
