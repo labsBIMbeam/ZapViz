@@ -22,6 +22,7 @@ class Settings:
     lnbits_url: str = os.getenv("LNBITS_URL", "")
     lnbits_api_key: str = os.getenv("LNBITS_API_KEY", "")
     lnbits_lnurlp: str = os.getenv("LNBITS_LNURLP", "")
+    lnbits_poll_enabled: bool = os.getenv("LNBITS_POLL_ENABLED", "false").lower() == "true"
     min_sats: int = int(os.getenv("MIN_SATS", "100"))
     display_duration: int = int(os.getenv("DISPLAY_DURATION", "60"))
     stream_interval: float = float(os.getenv("STREAM_INTERVAL", "0.1"))

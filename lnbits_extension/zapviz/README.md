@@ -21,6 +21,9 @@ are forwarded to ZapViz.
 If invoices are created directly by this extension later, keep `accept_untagged` disabled and tag
 invoices with `extra.tag = "zapviz"`.
 
+Do not also enable ZapViz Visual Server legacy polling against the same wallet. The party-safe path is
+LNbits extension -> Visual Server `/api/zaps`. Legacy polling is only a fallback for local testing.
+
 ## Configure
 
 Use the extension UI or API:
@@ -61,9 +64,17 @@ Content-Type: application/json
 
 ZapViz should return `202 Accepted`.
 
+Healthcheck used by the extension UI:
+
+```http
+GET <visual_api_url>/api/health
+```
+
+The connection test should show `ok` before enabling the extension for a live wallet.
+
 ## Notes
 
 - `payment_hash` is stored locally for idempotency.
-- Failed sends are retried by a background task.
+- Failed sends are retried by a background task with exponential backoff.
 - `amount_unit` defaults to `msat` because LNbits core payment models document `amount` as
   millisatoshis. If dni confirms the listener receives sats in his version, set it to `sat`.

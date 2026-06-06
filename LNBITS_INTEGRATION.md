@@ -10,6 +10,14 @@ Do not rely only on the built-in LNURLp webhook for production. LNURLp supports 
 Webhook URL, but the built-in webhook configuration is too weak for our needs because ZapViz expects
 authenticated, normalized, idempotent events.
 
+The current party path is:
+
+- LNbits ZapViz extension listens for paid invoices.
+- Extension writes an outbox row first.
+- Extension calls Visual Server `POST /api/zaps`.
+- Failed sends retry with backoff.
+- Visual Server legacy polling is disabled by default (`LNBITS_POLL_ENABLED=false`).
+
 Relevant LNbits docs:
 
 - LNbits extensions can define their own API endpoints, database tables, migrations, and frontend
@@ -87,6 +95,14 @@ Rules:
 - ZapViz returns `202 Accepted`; generation happens asynchronously.
 - Re-sending the same `payment_hash` must be safe. ZapViz returns `duplicate` if already queued.
 
+Health endpoint for operators and the LNbits settings UI:
+
+```http
+GET /api/health
+```
+
+It returns stream readiness, queue counts, renderer clients, and backend settings.
+
 ## LNbits Extension Requirements
 
 The extension should provide:
@@ -107,6 +123,8 @@ The extension should provide:
   the extension DB.
 - Retry behavior:
   If ZapViz is offline, retry with backoff. Never block the LNbits invoice listener for long work.
+- Healthcheck:
+  The admin UI should expose a connection test against Visual Server `/api/health`.
 
 ## Amount Handling
 
@@ -206,6 +224,7 @@ curl -X POST http://localhost:5001/api/zaps \
 4. Inspect ZapViz state:
 
 ```bash
+curl http://localhost:5001/api/health
 curl http://localhost:5001/api/show/state
 curl -H "Authorization: Bearer changeme" http://localhost:5001/api/zaps
 curl -H "Authorization: Bearer changeme" http://localhost:5001/api/media_jobs
@@ -219,6 +238,7 @@ curl -H "Authorization: Bearer changeme" http://localhost:5001/api/media_jobs
 ## What ZapViz Already Provides
 
 - `POST /api/zaps`: authenticated event ingest.
+- `GET /api/health`: operator/LNbits connection check.
 - SQLite persistence before visual processing.
 - Idempotency by `payment_hash`.
 - Async processing into the current stream server.

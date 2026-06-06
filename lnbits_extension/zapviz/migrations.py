@@ -26,8 +26,16 @@ async def m001_initial(db):
             response_json TEXT,
             error TEXT,
             attempts INT NOT NULL DEFAULT 0,
+            next_retry_at TIMESTAMP,
             created_at TIMESTAMP NOT NULL DEFAULT {db.timestamp_now},
             updated_at TIMESTAMP NOT NULL DEFAULT {db.timestamp_now}
         );
         """
     )
+
+
+async def m002_retry_backoff(db):
+    try:
+        await db.execute("ALTER TABLE zapviz.sent_zaps ADD COLUMN next_retry_at TIMESTAMP;")
+    except Exception:
+        pass

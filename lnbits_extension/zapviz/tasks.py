@@ -92,7 +92,7 @@ async def send_zap_to_visual(settings: ZapvizSettings, zap: SentZap) -> None:
     }
 
     try:
-        async with httpx.AsyncClient(timeout=5) as client:
+        async with httpx.AsyncClient(timeout=8) as client:
             response = await client.post(
                 f"{settings.visual_api_url.rstrip('/')}/api/zaps",
                 headers={"Authorization": f"Bearer {settings.visual_api_secret}"},
@@ -109,6 +109,27 @@ async def send_zap_to_visual(settings: ZapvizSettings, zap: SentZap) -> None:
     except Exception as exc:
         await mark_zap_failed(zap.payment_hash, str(exc))
         logger.warning("ZapViz: forward failed for {}: {}", zap.payment_hash, exc)
+
+
+async def test_visual_connection(settings: ZapvizSettings) -> dict[str, Any]:
+    """Check Visual Server reachability for the LNbits settings UI."""
+    if not settings.visual_api_url:
+        return {"ok": False, "error": "Visual API URL is not configured"}
+    if not settings.visual_api_secret:
+        return {"ok": False, "error": "Visual API secret is not configured"}
+    try:
+        async with httpx.AsyncClient(timeout=8) as client:
+            base_url = settings.visual_api_url.rstrip("/")
+            health_response = await client.get(f"{base_url}/api/health")
+            health_response.raise_for_status()
+            auth_response = await client.get(
+                f"{base_url}/api/zaps?limit=1",
+                headers={"Authorization": f"Bearer {settings.visual_api_secret}"},
+            )
+            auth_response.raise_for_status()
+        return {"ok": True, "health": health_response.json()}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
 
 
 def payment_extra(payment: Payment) -> dict[str, Any]:

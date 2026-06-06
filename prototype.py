@@ -196,6 +196,9 @@ async def _check_new_payments() -> None:
 
 async def lnbits_poll_loop():
     """Poll LNbits every 10s for new payments. Simple and reliable."""
+    if not settings.lnbits_poll_enabled:
+        logger.info("[lnbits] Legacy polling disabled")
+        return
     if not settings.lnbits_url or not settings.lnbits_api_key:
         logger.info("[lnbits] No LNbits config, polling disabled")
         return
@@ -752,6 +755,22 @@ async def show_state():
     }
 
 
+@app.get("/api/health")
+async def visual_health():
+    """Healthcheck for LNbits and operators."""
+    stream = await _stream_status(consume_zap_flag=False)
+    queue = visual_db.count_zap_events_by_status()
+    return {
+        "status": "ok",
+        "stream_url": STREAM_URL,
+        "stream_ready": bool(stream.get("ready")),
+        "stream": stream,
+        "queue": queue,
+        "renderer_clients": renderer_hub.client_count,
+        "video_backend": settings.video_backend,
+    }
+
+
 @app.websocket("/ws/show")
 async def show_events(websocket: WebSocket):
     """Renderer event stream for live show overlays and future video drops."""
@@ -921,7 +940,7 @@ async def replay(data: dict):
 @app.post("/api/save_frame")
 async def save_frame():
     """Capture current frame to gallery."""
-    status = await stream_status()
+    status = await _stream_status(consume_zap_flag=False)
     prompt = status.get("prompt", "")
     entry = await save_to_gallery(prompt, prompt)
     return {"status": "ok", "entry": entry}
@@ -1044,18 +1063,22 @@ async def set_drift(data: dict):
     return {"status": "ok", "drift": prompt_drift_enabled}
 
 
-@app.get("/api/stream_status")
-async def stream_status():
+async def _stream_status(*, consume_zap_flag: bool) -> dict:
     global last_prompt_is_zap
     try:
         async with httpx.AsyncClient(timeout=10) as client:
             data = (await client.get(f"{STREAM_URL}/api/status")).json()
             data["is_zap"] = last_prompt_is_zap
-            if last_prompt_is_zap:
+            if consume_zap_flag and last_prompt_is_zap:
                 last_prompt_is_zap = False  # consume flag so it only fires once
             return data
     except Exception:
         return {"ready": False, "error": "stream server unreachable"}
+
+
+@app.get("/api/stream_status")
+async def stream_status():
+    return await _stream_status(consume_zap_flag=True)
 
 
 @app.get("/stream")

@@ -57,6 +57,19 @@ class VisualDatabaseTest(unittest.TestCase):
         self.assertEqual(event["status"], "PROCESSING")
         self.assertIsNone(db.claim_next_zap_event())
 
+    def test_count_zap_events_by_status(self) -> None:
+        db = VisualDatabase(self.db_path("counts.sqlite"))
+        db.init()
+        db.create_zap_event(payment_hash="hash-1", sats=100, memo="neon tiger")
+        event, _ = db.create_zap_event(payment_hash="hash-2", sats=200, memo="laser owl")
+        db.update_zap_event(event["id"], status="FAILED", reason="test")
+
+        counts = db.count_zap_events_by_status()
+
+        self.assertEqual(counts["PENDING"], 1)
+        self.assertEqual(counts["FAILED"], 1)
+        self.assertEqual(counts["STREAMING"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

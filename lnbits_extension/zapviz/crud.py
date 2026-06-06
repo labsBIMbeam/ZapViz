@@ -1,3 +1,5 @@
+from datetime import datetime, timedelta, timezone
+
 from lnbits.db import Database
 
 from .models import SentZap, UpdateZapvizSettings, ZapvizSettings
@@ -84,11 +86,16 @@ async def list_retryable_zaps(limit: int = 20) -> list[SentZap]:
     return await db.fetchall(
         """
         SELECT * FROM zapviz.sent_zaps
-        WHERE status = 'failed' AND attempts < 8
+        WHERE status = 'failed'
+          AND attempts < 8
+          AND (next_retry_at IS NULL OR next_retry_at <= :now)
         ORDER BY updated_at ASC
         LIMIT :limit
         """,
-        {"limit": max(1, min(limit, 100))},
+        {
+            "limit": max(1, min(limit, 100)),
+            "now": datetime.now(timezone.utc),
+        },
         SentZap,
     )
 
@@ -127,6 +134,7 @@ async def mark_zap_sent(
             visual_status = :visual_status,
             response_json = :response_json,
             error = NULL,
+            next_retry_at = NULL,
             attempts = attempts + 1,
             updated_at = CURRENT_TIMESTAMP
         WHERE payment_hash = :payment_hash
@@ -140,14 +148,23 @@ async def mark_zap_sent(
 
 
 async def mark_zap_failed(payment_hash: str, error: str) -> None:
+    current = await get_sent_zap(payment_hash)
+    attempts = current.attempts if current else 0
+    delay_seconds = min(300, 5 * (2 ** min(attempts, 6)))
+    next_retry_at = datetime.now(timezone.utc) + timedelta(seconds=delay_seconds)
     await db.execute(
         """
         UPDATE zapviz.sent_zaps
         SET status = 'failed',
             error = :error,
+            next_retry_at = :next_retry_at,
             attempts = attempts + 1,
             updated_at = CURRENT_TIMESTAMP
         WHERE payment_hash = :payment_hash
         """,
-        {"payment_hash": payment_hash, "error": error[:500]},
+        {
+            "payment_hash": payment_hash,
+            "error": error[:500],
+            "next_retry_at": next_retry_at,
+        },
     )

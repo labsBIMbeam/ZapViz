@@ -258,6 +258,21 @@ class VisualDatabase:
             ).fetchall()
         return [_row_to_dict(row) or {} for row in rows]
 
+    def count_zap_events_by_status(self) -> dict[str, int]:
+        """Return zap event counts grouped by status."""
+        with self.connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT status, COUNT(*) AS count
+                FROM zap_events
+                GROUP BY status
+                """
+            ).fetchall()
+        counts = {status: 0 for status in sorted(ZAP_STATUSES)}
+        for row in rows:
+            counts[str(row["status"])] = int(row["count"])
+        return counts
+
     def create_asset(
         self,
         *,

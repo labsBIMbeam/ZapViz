@@ -15,7 +15,7 @@ from .crud import (
     update_settings,
 )
 from .models import SentZap, UpdateZapvizSettings, ZapvizSettings, ZapvizTestRequest
-from .tasks import send_zap_to_visual
+from .tasks import send_zap_to_visual, test_visual_connection
 
 
 zapviz_api_router = APIRouter()
@@ -88,6 +88,18 @@ async def api_send_test_zap(
             detail="ZapViz test zap was not stored",
         )
     return refreshed
+
+
+@zapviz_api_router.get("/api/v1/connection")
+async def api_test_connection(
+    key_info: WalletTypeInfo = Depends(require_admin_key),
+) -> dict:
+    settings = await get_or_create_settings(key_info.wallet.id)
+    result = await test_visual_connection(settings)
+    return {
+        "visual_api_url": settings.visual_api_url,
+        **result,
+    }
 
 
 @zapviz_api_router.get("/api/v1/example")
