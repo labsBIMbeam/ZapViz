@@ -15,7 +15,7 @@ import torch
 import uvicorn
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from PIL import Image
 
 sys.path.append(os.path.join(os.path.dirname(__file__), "..", ".."))
@@ -42,6 +42,7 @@ negative_prompt = os.environ.get("NEG_PROMPT", "blurry, low quality, deformed, a
 base_image: Image.Image | None = None
 current_frame: Image.Image | None = None
 latest_jpeg: bytes = b""
+latest_frame_id = 0
 frame_lock = threading.Lock()
 wrapper: StreamDiffusionWrapper | None = None
 fps_value = 0
@@ -111,7 +112,7 @@ def init_wrapper():
 
 def generation_loop():
     """Generate frames continuously."""
-    global latest_jpeg, current_frame, fps_value, prompt_dirty
+    global latest_jpeg, latest_frame_id, current_frame, fps_value, prompt_dirty
 
     frame_count = 0
     last_fps_time = time.time()
@@ -178,6 +179,7 @@ def generation_loop():
             output.save(buf, format="JPEG", quality=75)
             with frame_lock:
                 latest_jpeg = buf.getvalue()
+                latest_frame_id += 1
 
             frame_count += 1
             now = time.time()
@@ -197,17 +199,21 @@ def generation_loop():
 async def mjpeg_stream():
     """MJPEG video stream."""
     async def generate():
+        last_sent_id = -1
         while True:
             with frame_lock:
                 frame = latest_jpeg
-            if frame:
+                frame_id = latest_frame_id
+            if frame and frame_id != last_sent_id:
+                last_sent_id = frame_id
                 yield (
                     b"--frame\r\n"
                     b"Content-Type: image/jpeg\r\n"
                     b"Content-Length: " + str(len(frame)).encode() + b"\r\n\r\n"
                     + frame + b"\r\n"
                 )
-            await asyncio.sleep(0.02)
+            else:
+                await asyncio.sleep(0.01)
     return StreamingResponse(generate(), media_type="multipart/x-mixed-replace; boundary=frame")
 
 
@@ -218,7 +224,7 @@ async def single_frame():
         frame = latest_jpeg
     if not frame:
         return JSONResponse({"error": "no frame"}, status_code=503)
-    return StreamingResponse(io.BytesIO(frame), media_type="image/jpeg")
+    return Response(content=frame, media_type="image/jpeg")
 
 
 @app.post("/api/prompt")
