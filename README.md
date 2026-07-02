@@ -148,6 +148,18 @@ Key endpoints on the controller (`localhost:5001`):
 - **Ollama** (optional, for prompt enhancement)
 - **fal.ai** or **Together.ai** account (optional, for FLUX seed images)
 
+## 600B Context
+
+ZapViz was born for the 600 parties -- one window of the 600 Billion ecosystem:
+
+- **Same LNbits** -- party tickets (LNbits Events extension) and zap prompts run on the same
+  instance, `lnbits.600.wtf`.
+- **Physical twin** -- the zap→art loop on the party screen mirrors the zap→growth loop of
+  [PalaceOfCulture](https://github.com/600-000-000-000/PalaceOfCulture), where locked sats grow
+  into world objects.
+- **Reference contract** -- the `POST /api/paid` webhook (payment + memo) doubles as the
+  reference for the in-game sats shop.
+
 ## License
 
 MIT
