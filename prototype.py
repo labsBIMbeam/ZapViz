@@ -2816,12 +2816,14 @@ async function updateBootBadge(ready){
     if(!el){
       el=document.createElement('div');el.id='boot-badge';
       el.style.cssText='position:fixed;top:50%;left:50%;transform:translate(-50%,-50%);'+
-        'color:#f7931a;font:600 1.1rem system-ui;text-align:center;opacity:.85;z-index:50';
+        'color:#f7931a;font:800 3.4rem/1.3 system-ui;text-align:center;z-index:50;'+
+        'text-shadow:0 0 28px rgba(247,147,26,.55);white-space:nowrap';
+      el.animate([{opacity:.55},{opacity:1},{opacity:.55}],{duration:2400,iterations:Infinity});
       document.body.appendChild(el);
     }
     const m=Math.floor((Date.now()-_bootSince)/60000),s=Math.floor(((Date.now()-_bootSince)%60000)/1000);
-    el.innerHTML='⚡ STREAM BOOTING<br><span style="font-size:.75rem;color:#888">'+
-      m+'m '+(s<10?'0':'')+s+'s — takes ~5 min, do not restart</span>';
+    el.innerHTML='⚡ STREAM BOOTING<br><span style="font-size:1.3rem;color:#ddd;font-weight:600;'+
+      'letter-spacing:.08em">'+m+'m '+(s<10?'0':'')+s+'s — ready in ~5 min, do not restart</span>';
   }catch{}
 }
 
