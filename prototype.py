@@ -1279,6 +1279,7 @@ def _docker_run_cmd(preset_name: str = "kohaku") -> str:
         f"-e NOISE=0.015 "
         f"-e GUIDANCE=1.2 "
         f"-e VAE=madebyollin/taesd "
+        f"-e TARGET_FPS={settings.target_fps} "
         f"{lora_flag}"
     )
     return (

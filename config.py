@@ -26,6 +26,8 @@ class Settings:
     min_sats: int = int(os.getenv("MIN_SATS", "100"))
     display_duration: int = int(os.getenv("DISPLAY_DURATION", "60"))
     stream_interval: float = float(os.getenv("STREAM_INTERVAL", "0.1"))
+    # Generation rate cap passed to the stream container. 0 = uncapped.
+    target_fps: float = float(os.getenv("TARGET_FPS", "0"))
     styles: list[str] | None = None
 
     # Seed image generation
