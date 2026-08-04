@@ -2821,9 +2821,16 @@ async function updateBootBadge(ready){
       el.animate([{opacity:.55},{opacity:1},{opacity:.55}],{duration:2400,iterations:Infinity});
       document.body.appendChild(el);
     }
-    const m=Math.floor((Date.now()-_bootSince)/60000),s=Math.floor(((Date.now()-_bootSince)%60000)/1000);
-    el.innerHTML='⚡ STREAM BOOTING<br><span style="font-size:1.3rem;color:#ddd;font-weight:600;'+
-      'letter-spacing:.08em">'+m+'m '+(s<10?'0':'')+s+'s — ready in ~5 min, do not restart</span>';
+    const el_ms=Date.now()-_bootSince;
+    const m=Math.floor(el_ms/60000),s=Math.floor((el_ms%60000)/1000);
+    // Past ~9 min it is not booting any more: a WSL VM bounce leaves the container
+    // with a dead 9p mount, hung at 0% forever. Then restarting IS the fix.
+    const stalled=el_ms>9*60000;
+    el.style.color=stalled?'#e05555':'#f7931a';
+    el.style.textShadow=stalled?'0 0 28px rgba(224,85,85,.55)':'0 0 28px rgba(247,147,26,.55)';
+    el.innerHTML=(stalled?'⚠ BOOT STALLED':'⚡ STREAM BOOTING')+
+      '<br><span style="font-size:1.3rem;color:#ddd;font-weight:600;letter-spacing:.08em">'+
+      m+'m '+(s<10?'0':'')+s+'s — '+(stalled?'restart the container (mount is dead)':'ready in ~5 min, do not restart')+'</span>';
   }catch{}
 }
 

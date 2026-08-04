@@ -784,10 +784,14 @@ function applyMonitor(){
   }
 }
 async function startDocker(){
-  toast('starting docker container…');
-  try{const r=await post('/api/docker/start');const d=await r.json().catch(()=>({}));
-    toast(d.status?('docker: '+d.status):'docker start requested')}
-  catch{toast('⚠ docker start failed')}
+  // When the boot has stalled the container is up but hung — restart, don't start.
+  const stalled=dockerUp&&bootSince&&(Date.now()-bootSince)>9*60000;
+  const url=stalled?'/api/docker/restart':'/api/docker/start';
+  toast(stalled?'restarting hung container…':'starting docker container…');
+  try{const r=await post(url);const d=await r.json().catch(()=>({}));
+    bootSince=Date.now();
+    toast(d.status?('docker: '+d.status):'docker '+(stalled?'restart':'start')+' requested')}
+  catch{toast('⚠ docker '+(stalled?'restart':'start')+' failed')}
 }
 
 // ─── Polling: status / payments / gallery ───
@@ -806,7 +810,7 @@ async function pollStatus(){
     updateNoSignal();
   }catch{streamReady=false;$('led-stream').className='led err'}
 }
-let dockerUp=false;
+let dockerUp=false,bootSince=null;
 async function pollDocker(){
   try{
     const d=await (await fetch('/api/docker/status')).json();
@@ -819,17 +823,34 @@ async function pollDocker(){
 // Container boots for ~5 min with no output — a Restart click during that window
 // SIGKILLs the load and starts over, so tell the operator to leave it alone.
 function updateNoSignal(){
-  if(streamReady)return;
+  if(streamReady){bootSince=null;return}
   if(dockerUp){
-    $('ns-title').textContent='PIPELINE BOOTING';
-    $('ns-sub').textContent='~5 min; first boot after model/steps change compiles engines (10-30 min) — do not restart';
-    $('ns-start').style.display='none';
+    if(!bootSince)bootSince=Date.now();
+    const ms=Date.now()-bootSince;
+    const mm=Math.floor(ms/60000)+'m '+String(Math.floor((ms%60000)/1000)).padStart(2,'0')+'s';
+    // A WSL VM bounce leaves a dead 9p mount: container runs, boot hangs at 0% forever.
+    if(ms>9*60000){
+      $('ns-title').textContent='BOOT STALLED';
+      $('ns-title').style.color='var(--err)';
+      $('ns-sub').textContent=mm+' — mount likely dead, restart the container';
+      $('ns-start').textContent='RESTART DOCKER';
+      $('ns-start').style.display='';
+    }else{
+      $('ns-title').textContent='PIPELINE BOOTING';
+      $('ns-title').style.color='';
+      $('ns-sub').textContent=mm+' — ready in ~5 min, do not restart';
+      $('ns-start').style.display='none';
+    }
   }else{
+    bootSince=null;
     $('ns-title').textContent='NO SIGNAL';
+    $('ns-title').style.color='';
     $('ns-sub').textContent='streamdiffusion offline';
+    $('ns-start').textContent='START DOCKER';
     $('ns-start').style.display='';
   }
 }
+setInterval(()=>{if(!streamReady&&dockerUp)updateNoSignal()},1000);
 async function pollModel(){
   try{
     const d=await (await fetch('/api/current_model')).json();
