@@ -2802,8 +2802,32 @@ function audioLoop(){
 }
 audioLoop();
 
+// Boot indicator: black screen during the ~5 min container boot reads as "broken"
+// and invites restart clicks that kill the boot — show the state instead.
+let _bootSince=null;
+async function updateBootBadge(ready){
+  let el=document.getElementById('boot-badge');
+  if(ready){if(el)el.remove();_bootSince=null;return}
+  try{
+    const ds=await (await fetch('/api/docker/status')).json();
+    const booting=ds.status==='running';
+    if(!booting){if(el)el.remove();_bootSince=null;return}
+    if(!_bootSince)_bootSince=Date.now();
+    if(!el){
+      el=document.createElement('div');el.id='boot-badge';
+      el.style.cssText='position:fixed;top:50%;left:50%;transform:translate(-50%,-50%);'+
+        'color:#f7931a;font:600 1.1rem system-ui;text-align:center;opacity:.85;z-index:50';
+      document.body.appendChild(el);
+    }
+    const m=Math.floor((Date.now()-_bootSince)/60000),s=Math.floor(((Date.now()-_bootSince)%60000)/1000);
+    el.innerHTML='⚡ STREAM BOOTING<br><span style="font-size:.75rem;color:#888">'+
+      m+'m '+(s<10?'0':'')+s+'s — takes ~5 min, do not restart</span>';
+  }catch{}
+}
+
 async function poll(){try{
   const r=await fetch('/api/stream_status');const d=await r.json();
+  updateBootBadge(!!d.ready);
   if(d.ready){
     // Keep one direct MJPEG stream for the foreground only.
     if(!main.src.includes('/stream')){main.src=DS+'/stream';
