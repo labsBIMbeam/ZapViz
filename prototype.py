@@ -1263,6 +1263,10 @@ def _docker_run_cmd(preset_name: str = "kohaku") -> str:
     lora_flag = f"-e LORA={lora} " if lora != "none" else ""
     env_flags = (
         f"-e HF_HOME=/cache "
+        # Offline-first: models are pre-cached; a hub check on flaky WSL/VPN DNS
+        # makes the wrapper exit() and kills the boot (root cause of party crashes)
+        f"-e HF_HUB_OFFLINE=1 "
+        f"-e TRANSFORMERS_OFFLINE=1 "
         f"-e ACCEL=tensorrt "
         f"-e STEPS={steps} "
         f"-e CFG_TYPE={cfg_type} "
@@ -1282,7 +1286,7 @@ def _docker_run_cmd(preset_name: str = "kohaku") -> str:
         f"-v {DOCKER_STREAM_SERVER}:/streamdiffusion/stream_server.py "
         f"-w /streamdiffusion "
         f"{DOCKER_IMAGE} "
-        f"bash -c \"pip install 'numpy<2' 'cuda-python<12.4' fastapi uvicorn -q && python stream_server.py\""
+        f"bash -c \"pip install 'numpy<2' 'cuda-python<12.4' fastapi uvicorn -q && python -u stream_server.py\""
     )
 
 
