@@ -1412,6 +1412,13 @@ async def list_images():
 async def index():
     return CONTROL_HTML
 
+
+@app.get("/deck", response_class=HTMLResponse)
+async def deck_page():
+    """Resolume-style performance deck (clip grid over the existing APIs)."""
+    return (Path(__file__).parent / "static" / "deck.html").read_text(encoding="utf-8")
+
+
 @app.get("/fullscreen", response_class=HTMLResponse)
 async def fullscreen_page():
     return FULLSCREEN_HTML
