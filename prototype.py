@@ -1288,6 +1288,11 @@ def _docker_run_cmd(preset_name: str = "kohaku") -> str:
         f"-e GUIDANCE=1.2 "
         f"-e VAE=madebyollin/taesd "
         f"-e TARGET_FPS={settings.target_fps} "
+        # torch spreads small per-frame ops over every core and OpenMP threads
+        # busy-wait between them: measured 640-1250% CPU for 5-9 fps. Capping the
+        # pool and making the wait passive gave 145% CPU and 8-11 fps, because on
+        # a laptop that wasted CPU heat comes straight out of the GPU's budget.
+        f"-e OMP_NUM_THREADS=4 -e MKL_NUM_THREADS=4 -e OMP_WAIT_POLICY=PASSIVE "
         f"{lora_flag}"
     )
     return (
