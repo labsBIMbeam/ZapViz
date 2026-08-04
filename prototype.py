@@ -1759,7 +1759,7 @@ pre#raw{font-size:.6rem;color:var(--d);white-space:pre-wrap;max-height:50px;over
       </div>
     </div>
     <div class="c" style="padding:0;overflow:hidden;position:relative">
-      <img id="live-preview" src="/frame" style="width:100%;max-height:200px;object-fit:contain;display:block;background:#111;cursor:pointer" onclick="pvNext()">
+      <img id="live-preview" src="/frame" style="width:100%;max-height:200px;object-fit:contain;display:block;background:#111;cursor:pointer" onclick="pvClick()" title="click = back to live">
       <div id="live-prompt" style="position:absolute;bottom:0;left:0;right:0;padding:6px 8px;background:linear-gradient(transparent,rgba(0,0,0,0.85));font-size:.65rem;color:var(--t);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">--</div>
       <div style="position:absolute;top:6px;left:6px;display:flex;gap:4px;align-items:center">
         <button onclick="pvPrev()" style="background:rgba(0,0,0,0.6);border:1px solid #555;color:var(--t);border-radius:3px;padding:1px 8px;font-size:.7rem;cursor:pointer">◀</button>
@@ -2244,13 +2244,20 @@ async function saveFrame(){await fetch('/api/save_frame',{method:'POST'});
   document.getElementById('zap-result').textContent='Frame saved to gallery';pvLoadGallery()}
 
 // ─── Preview gallery browsing ───
-let _pvGallery=[],_pvIdx=-1;
+let _pvGallery=[],_pvIdx=-1,_pvFile='';
 window._pvBrowsing=false;
 let _activeBuildFilename='';
 
 async function pvLoadGallery(){
   try{const r=await fetch('/api/gallery');const d=await r.json();
-    _pvGallery=(d.gallery||[]).slice().reverse()}catch{}}
+    _pvGallery=(d.gallery||[]).slice().reverse();
+    // Every zap appends to the gallery, which shifts every index. Re-anchor on the
+    // filename so the viewer keeps showing the picture the user is looking at.
+    if(window._pvBrowsing&&_pvFile){
+      const i=_pvGallery.findIndex(e=>e.filename===_pvFile);
+      if(i>=0){_pvIdx=i;document.getElementById('pv-counter').textContent=(i+1)+'/'+_pvGallery.length}
+    }
+  }catch{}}
 pvLoadGallery();setInterval(pvLoadGallery,10000);
 
 function setPreviewFromEntry(entry,label){
@@ -2270,23 +2277,28 @@ function setPreviewFromEntry(entry,label){
   }
 }
 
-async function pollActiveBuild(){
-  // Only update preview from gallery when user is not browsing and stream is offline
-  if(window._pvBrowsing)return;
-  // If stream is live, poll() handles the /frame update — skip gallery override
-}
-
 function pvShowIdx(){
   if(!_pvGallery.length)return;
   if(_pvIdx<0)_pvIdx=_pvGallery.length-1;
   if(_pvIdx>=_pvGallery.length)_pvIdx=0;
   const e=_pvGallery[_pvIdx];
+  _pvFile=e.filename;
   setPreviewFromEntry(e,(_pvIdx+1)+'/'+_pvGallery.length);
   window._pvBrowsing=true;
 }
-function pvNext(){pvLoadGallery().then(()=>{_pvIdx++;pvShowIdx()})}
-function pvPrev(){pvLoadGallery().then(()=>{_pvIdx--;pvShowIdx()})}
-function pvLive(){window._pvBrowsing=false;_pvIdx=-1;pollActiveBuild()}
+// Step through the cached list. Reloading first made every click race a gallery
+// fetch, so arrows landed on whatever the list looked like after the reload.
+function pvNext(){if(_pvGallery.length){_pvIdx++;pvShowIdx()}}
+function pvPrev(){if(_pvGallery.length){_pvIdx--;pvShowIdx()}}
+function pvLive(){
+  window._pvBrowsing=false;_pvIdx=-1;_pvFile='';
+  const lp=document.getElementById('live-preview');
+  if(lp)lp.src=DS+'/frame?t='+Date.now();  // restore now, not on the next 3s poll
+  document.getElementById('pv-counter').textContent='live';
+}
+// Clicking the picture used to advance the gallery, so inspecting a frame moved
+// it. Now it just returns to the live view when browsing.
+function pvClick(){if(window._pvBrowsing)pvLive()}
 async function pvReplay(){
   if(!window._pvBrowsing||!_pvGallery[_pvIdx])return;
   const e=_pvGallery[_pvIdx];
@@ -2301,6 +2313,7 @@ async function pvDelete(){
   if(!confirm('Delete '+e.filename+'?'))return;
   await fetch('/api/gallery/delete',{method:'POST',headers:{'Content-Type':'application/json'},
     body:JSON.stringify({filename:e.filename})});
+  _pvFile='';  // the anchor is gone; let the index decide which frame shows next
   await pvLoadGallery();
   if(_pvIdx>=_pvGallery.length)_pvIdx=_pvGallery.length-1;
   if(_pvGallery.length)pvShowIdx();else pvLive();

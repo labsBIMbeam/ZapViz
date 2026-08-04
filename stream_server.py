@@ -56,6 +56,10 @@ noise_strength = float(os.environ.get("NOISE", "0.0"))
 guidance_scale = float(os.environ.get("GUIDANCE", "1.0"))
 delta = float(os.environ.get("DELTA", "0.5"))
 prompt_dirty = False
+# Frame pacing. 0 = run flat out. A cap the GPU can always meet trades peak fps for
+# an even cadence and idle time between frames, which keeps the laptop cooler and
+# stops the throttle spiral. It can never raise fps above what the hardware delivers.
+target_fps = float(os.environ.get("TARGET_FPS", "0"))
 
 
 def create_base_image() -> Image.Image:
@@ -208,6 +212,7 @@ def gpu_loop():
                 print(f"[stream] Prompt updated: {current_prompt}")
 
             input_img = input_q.get()
+            started = time.time()
             output = wrapper(image=input_img)
             current_frame = output
 
@@ -224,6 +229,13 @@ def gpu_loop():
                 fps_value = frame_count
                 frame_count = 0
                 last_fps_time = now
+
+            # Pace to the target: sleep only the leftover budget, so a GPU that is
+            # already slower than the target is never delayed further.
+            if target_fps > 0:
+                leftover = (1.0 / target_fps) - (time.time() - started)
+                if leftover > 0:
+                    time.sleep(leftover)
 
         except Exception as e:
             print(f"[stream] gpu error: {e}")
@@ -339,6 +351,14 @@ async def update_negative(data: dict):
     return {"status": "ok", "negative_prompt": negative_prompt}
 
 
+@app.post("/api/target_fps")
+async def update_target_fps(data: dict):
+    """Cap the generation rate. 0 = uncapped."""
+    global target_fps
+    target_fps = max(0.0, min(60.0, float(data.get("fps", 0))))
+    return {"status": "ok", "target_fps": target_fps}
+
+
 @app.post("/api/reset")
 async def reset_frame():
     global current_frame
@@ -352,6 +372,7 @@ async def reset_frame():
 async def status():
     return {
         "fps": fps_value,
+        "target_fps": target_fps,
         "prompt": current_prompt,
         "negative_prompt": negative_prompt,
         "feedback": feedback_strength,
