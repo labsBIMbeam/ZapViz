@@ -822,7 +822,7 @@ function updateNoSignal(){
   if(streamReady)return;
   if(dockerUp){
     $('ns-title').textContent='PIPELINE BOOTING';
-    $('ns-sub').textContent='tensorrt load takes ~5 min — do not restart';
+    $('ns-sub').textContent='~5 min; first boot after model/steps change compiles engines (10-30 min) — do not restart';
     $('ns-start').style.display='none';
   }else{
     $('ns-title').textContent='NO SIGNAL';
