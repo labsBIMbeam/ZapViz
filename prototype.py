@@ -1279,6 +1279,9 @@ def _docker_run_cmd(preset_name: str = "kohaku") -> str:
         f"-e NOISE=0.015 "
         f"-e GUIDANCE=1.2 "
         f"-e VAE=madebyollin/taesd "
+        # torch grabs every core for small per-frame CPU ops; on a laptop that heat
+        # comes straight out of the GPU's thermal budget
+        f"-e OMP_NUM_THREADS=4 "
         f"{lora_flag}"
     )
     return (
@@ -2613,10 +2616,19 @@ function autoVal(key,audioLevel,t){
 }
 
 function ensureBackgroundRefresh(){
+  bg.style.display='';
   if(bgRefreshTimer)return;
   const refresh=()=>{bg.src='/frame?t='+Date.now()};
   refresh();
   bgRefreshTimer=setInterval(refresh,1200);
+}
+
+// The ambilight layer is a 58px-blurred copy of the stream. If the sharp
+// foreground goes away, leaving it up makes the whole wall look out of focus.
+function stopBackgroundRefresh(){
+  if(bgRefreshTimer){clearInterval(bgRefreshTimer);bgRefreshTimer=null}
+  bg.style.display='none';
+  if(main.src){main.src=''}
 }
 
 // Apply FX toggles to CSS
@@ -2845,6 +2857,7 @@ async function updateBootBadge(ready){
 async function poll(){try{
   const r=await fetch('/api/stream_status');const d=await r.json();
   updateBootBadge(!!d.ready);
+  if(!d.ready)stopBackgroundRefresh();
   if(d.ready){
     // Keep one direct MJPEG stream for the foreground only.
     if(!main.src.includes('/stream')){main.src=DS+'/stream';
