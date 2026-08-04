@@ -2506,11 +2506,6 @@ FULLSCREEN_HTML = """<!DOCTYPE html>
 *{margin:0;padding:0}body{background:#000;overflow:hidden;cursor:none}
 body:hover{cursor:default}
 
-/* Ambilight: blurred copy behind */
-#bg{position:fixed;top:-10%;left:-10%;width:120%;height:120%;object-fit:cover;
-  filter:blur(58px) brightness(0.34) saturate(1.45);z-index:0;opacity:.88;
-  transition:filter 0.3s ease-out;will-change:filter,opacity}
-
 /* Center image — smooth transitions on ALL properties */
 #main{position:fixed;top:50%;left:50%;transform:translate(-50%,-50%);
   height:94vh;width:auto;max-width:94vw;object-fit:contain;z-index:1;
@@ -2553,8 +2548,6 @@ body:hover #hud{opacity:1}
   text-shadow:0 0 10px rgba(0,0,0,.8);pointer-events:none;z-index:5;text-align:center;max-width:80vw}
 #prompt-display.show{opacity:1}
 </style></head><body>
-<!-- Ambilight background: same stream, CSS blurred -->
-<img id="bg" src="">
 <!-- Main center image: direct MJPEG, full speed -->
 <img id="main" src="">
 <!-- Overlays -->
@@ -2608,12 +2601,11 @@ body:hover #hud{opacity:1}
 <div id="prompt-display"></div>
 <script>
 const DS='';
-const main=document.getElementById('main'),bg=document.getElementById('bg');
+const main=document.getElementById('main');
 const grade=document.getElementById('grade'),grain=document.getElementById('grain');
 const flash=document.getElementById('flash');
 const waveCv=document.getElementById('wave'),wCtx=waveCv.getContext('2d');
 let currentPrompt='';
-let bgRefreshTimer=null;
 
 // Audio
 let audioCtx=null,analyser=null,audioOn=false;
@@ -2666,19 +2658,9 @@ function autoVal(key,audioLevel,t){
   return mn+(mx-mn)*blend;
 }
 
-function ensureBackgroundRefresh(){
-  bg.style.display='';
-  if(bgRefreshTimer)return;
-  const refresh=()=>{bg.src='/frame?t='+Date.now()};
-  refresh();
-  bgRefreshTimer=setInterval(refresh,1200);
-}
-
-// The ambilight layer is a 58px-blurred copy of the stream. If the sharp
-// foreground goes away, leaving it up makes the whole wall look out of focus.
-function stopBackgroundRefresh(){
-  if(bgRefreshTimer){clearInterval(bgRefreshTimer);bgRefreshTimer=null}
-  bg.style.display='none';
+// Drop the MJPEG connection when the stream goes away, so a stale last frame
+// does not sit on the wall pretending to be live.
+function clearStreamImage(){
   if(main.src){main.src=''}
 }
 
@@ -2802,9 +2784,6 @@ function audioLoop(){
   if(fx.invert){const invThr=_inv/100;if(bVal>invThr)filters.push('invert(1)')}
   main.style.filter=filters.length?filters.join(' '):'none';
 
-  // Ambilight glow intensity
-  bg.style.filter='blur(58px) brightness('+(0.24+drive*0.26*mix)+') saturate('+(1.22+drive*0.62*mix)+')';
-  bg.style.opacity=(0.76+drive*0.12*mix).toFixed(3);
   grade.style.opacity=(0.24+drive*0.13*mix).toFixed(3);
   grain.style.opacity=(0.032+drive*0.018*mix).toFixed(3);
 
@@ -2908,12 +2887,11 @@ async function updateBootBadge(ready){
 async function poll(){try{
   const r=await fetch('/api/stream_status');const d=await r.json();
   updateBootBadge(!!d.ready);
-  if(!d.ready)stopBackgroundRefresh();
+  if(!d.ready)clearStreamImage();
   if(d.ready){
     // Keep one direct MJPEG stream for the foreground only.
     if(!main.src.includes('/stream')){main.src=DS+'/stream';
       main.onerror=()=>{setTimeout(()=>{main.src='';setTimeout(()=>{main.src=DS+'/stream'},1000)},2000)}}
-    ensureBackgroundRefresh();
     document.getElementById('info').textContent=(d.fps||0)+' FPS'+(audioOn?' | Audio ON':' | Click for audio | F=fullscreen');
     if(d.prompt&&d.prompt!==currentPrompt){
       const isFirst=!currentPrompt;
