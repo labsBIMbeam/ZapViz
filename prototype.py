@@ -76,6 +76,12 @@ async def prompt_drift_loop():
         await asyncio.sleep(prompt_drift_interval)
         if not prompt_drift_enabled:
             continue
+        # A guest paid for this prompt — let it own the screen for its display slot
+        since_zap = time.time() - last_zap_at
+        if since_zap < settings.display_duration:
+            logger.info("[drift] skipped, zap on screen for %ds more",
+                        int(settings.display_duration - since_zap))
+            continue
         try:
             place = random.choice(DRIFT_PLACES)
             vibe = random.choice(DRIFT_VIBES)
@@ -556,6 +562,7 @@ payments: list[dict] = []  # [{sats, prompt, timestamp, payment_hash}]
 total_sats = 0
 total_zaps = 0
 last_prompt_is_zap = False  # True when prompt change came from a zap, False for replay
+last_zap_at = 0.0  # guests paid for their prompt — drift must not talk over it
 
 
 def _set_active_gallery(filename: str | None) -> None:
@@ -803,12 +810,13 @@ async def show_events(websocket: WebSocket):
 @app.post("/api/zap")
 async def zap(data: dict):
     """Main entry: receive a prompt (from LNbits webhook or UI), transform it, send to stream."""
-    global last_prompt_is_zap
+    global last_prompt_is_zap, last_zap_at
     raw_prompt = data.get("prompt", "").strip()
     sats = data.get("sats", 0)
     if not raw_prompt:
         return {"status": "error", "reason": "no prompt"}
     last_prompt_is_zap = True
+    last_zap_at = time.time()
 
     # Transform with LLM
     prompt = await transform_prompt(raw_prompt)
