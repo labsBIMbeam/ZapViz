@@ -1279,9 +1279,6 @@ def _docker_run_cmd(preset_name: str = "kohaku") -> str:
         f"-e NOISE=0.015 "
         f"-e GUIDANCE=1.2 "
         f"-e VAE=madebyollin/taesd "
-        # torch grabs every core for small per-frame CPU ops; on a laptop that heat
-        # comes straight out of the GPU's thermal budget
-        f"-e OMP_NUM_THREADS=4 "
         f"{lora_flag}"
     )
     return (
