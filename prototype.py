@@ -2804,15 +2804,22 @@ audioLoop();
 
 // Boot indicator: black screen during the ~5 min container boot reads as "broken"
 // and invites restart clicks that kill the boot — show the state instead.
-let _bootSince=null;
+let _bootSince=null,_bootBusy=false;
+// Remove ALL matches, not just the first: duplicates are fatal here, since
+// getElementById would then leave the extras on screen forever.
+function clearBootBadge(){
+  document.querySelectorAll('#boot-badge').forEach(e=>e.remove());
+  _bootSince=null;
+}
 async function updateBootBadge(ready){
-  let el=document.getElementById('boot-badge');
-  if(ready){if(el)el.remove();_bootSince=null;return}
+  if(ready){clearBootBadge();return}
+  if(_bootBusy)return;  // the await below must not let a second poll in
+  _bootBusy=true;
   try{
     const ds=await (await fetch('/api/docker/status')).json();
-    const booting=ds.status==='running';
-    if(!booting){if(el)el.remove();_bootSince=null;return}
+    if(ds.status!=='running'){clearBootBadge();return}
     if(!_bootSince)_bootSince=Date.now();
+    let el=document.getElementById('boot-badge');
     if(!el){
       el=document.createElement('div');el.id='boot-badge';
       el.style.cssText='position:fixed;top:50%;left:50%;transform:translate(-50%,-50%);'+
@@ -2832,6 +2839,7 @@ async function updateBootBadge(ready){
       '<br><span style="font-size:1.3rem;color:#ddd;font-weight:600;letter-spacing:.08em">'+
       m+'m '+(s<10?'0':'')+s+'s — '+(stalled?'restart the container (mount is dead)':'ready in ~5 min, do not restart')+'</span>';
   }catch{}
+  finally{_bootBusy=false}
 }
 
 async function poll(){try{
