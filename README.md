@@ -46,7 +46,7 @@ Start the StreamDiffusion Docker container (requires NVIDIA GPU + WSL2 on Window
 
 ```bash
 docker run -d --name streamdiff --gpus all -p 7860:7860 \
-  -e HF_HOME=/cache -e ACCEL=tensorrt -e MODEL=KBlueLeaf/kohaku-v2.1 \
+  -e HF_HOME=/cache -e HF_HUB_OFFLINE=1 -e ACCEL=tensorrt -e MODEL=KBlueLeaf/kohaku-v2.1 \
   -e VAE=madebyollin/taesd -e STEPS=22,32,45 \
   -v ./hf-cache:/cache \
   -v ./stream_server.py:/streamdiffusion/stream_server.py \

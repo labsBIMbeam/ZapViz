@@ -1135,6 +1135,9 @@ MODEL_PRESETS = {
     "kohaku": {
         "label": "KohakuV2 + LCM (recommended)",
         "MODEL": "KBlueLeaf/kohaku-v2.1",
+        # Keep 3 steps: the batch-3 TensorRT engine is prebuilt. New engine builds
+        # (any other step count) abort on the current driver/WSL combo — 2-step
+        # needs a fixed build environment first.
         "STEPS": "22,32,45",
         "CFG_TYPE": "none",
     },
