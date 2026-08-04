@@ -1283,9 +1283,10 @@ def _docker_run_cmd(preset_name: str = "kohaku") -> str:
         f"{lora_flag}"
     )
     return (
-        # on-failure: wrapper init flakes randomly on this driver/WSL combo —
-        # docker retries the boot itself; manual stops are still respected
-        f"run -d --name {DOCKER_CONTAINER} --gpus all --restart on-failure:5 -p 7860:7860 "
+        # unless-stopped, not on-failure: uvicorn exits 0 on SIGTERM, which
+        # on-failure treats as success and never restarts — that is what left
+        # the party screen black. Explicit `docker stop` is still respected.
+        f"run -d --name {DOCKER_CONTAINER} --gpus all --restart unless-stopped -p 7860:7860 "
         f"{env_flags} "
         f"-v {DOCKER_HF_CACHE}:/cache "
         f"-v {DOCKER_ENGINES_CACHE}:/streamdiffusion/engines "
