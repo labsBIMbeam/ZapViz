@@ -29,13 +29,17 @@ class Settings:
     styles: list[str] | None = None
 
     # Seed image generation
-    seed_backend: str = os.getenv("SEED_BACKEND", "none")  # fal | together | none
+    seed_backend: str = os.getenv("SEED_BACKEND", "none")  # fal | together | codex | scene | none
     fal_api_key: str = os.getenv("FAL_API_KEY", "")
     fal_model: str = os.getenv("FAL_MODEL", "schnell")  # schnell | pro
     together_api_key: str = os.getenv("TOGETHER_API_KEY", "")
 
+    # Codex CLI (subscription-covered local LLM for prompts + scene seeds)
+    codex_cmd: str = os.getenv("CODEX_CMD", "codex")
+    codex_model: str = os.getenv("CODEX_MODEL", "")  # empty = CLI default
+
     # Prompt enhancement
-    prompt_backend: str = os.getenv("PROMPT_BACKEND", "fal")  # fal | ollama | groq | none
+    prompt_backend: str = os.getenv("PROMPT_BACKEND", "fal")  # fal | ollama | groq | codex | none
     fal_llm_model: str = os.getenv("FAL_LLM_MODEL", "google/gemini-2.5-flash")
     ollama_url: str = os.getenv("OLLAMA_URL", "http://localhost:11434")
     ollama_model: str = os.getenv("OLLAMA_MODEL", "qwen2.5:7b")
@@ -43,9 +47,7 @@ class Settings:
     groq_model: str = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
 
     # Docker paths (WSL mounts)
-    docker_hf_cache: str = os.getenv(
-        "DOCKER_HF_CACHE", "/mnt/g/Tools/StreamDiffusion/hf-cache"
-    )
+    docker_hf_cache: str = os.getenv("DOCKER_HF_CACHE", "/mnt/g/Tools/StreamDiffusion/hf-cache")
     docker_stream_server: str = os.getenv(
         "DOCKER_STREAM_SERVER", "/mnt/g/Github/ZapViz/stream_server.py"
     )

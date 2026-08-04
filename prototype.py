@@ -20,6 +20,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
+from codex_llm import run_codex
 from config import settings
 from generators import generate_seed_image
 from renderer_events import RendererHub
@@ -421,6 +422,19 @@ async def transform_prompt_groq(raw_prompt: str) -> str | None:
     return None
 
 
+async def transform_prompt_codex(raw_prompt: str) -> str | None:
+    """Use Codex CLI (subscription-covered, no API key) for prompt enhancement."""
+    result = await run_codex(
+        f"{_get_prompt_system()}\n\nUser prompt: {raw_prompt}",
+        codex_cmd=settings.codex_cmd,
+        model=settings.codex_model,
+        timeout=45,
+    )
+    if result:
+        return result.strip("\"'").split("\n")[0].strip() or None
+    return None
+
+
 async def transform_prompt(raw_prompt: str) -> str:
     """Transform raw prompt using the configured backend. Falls back gracefully."""
     result = None
@@ -431,6 +445,10 @@ async def transform_prompt(raw_prompt: str) -> str:
         result = await transform_prompt_ollama(raw_prompt)
     elif settings.prompt_backend == "groq":
         result = await transform_prompt_groq(raw_prompt)
+    elif settings.prompt_backend == "codex":
+        result = await transform_prompt_codex(raw_prompt)
+        if result is None:
+            result = await transform_prompt_ollama(raw_prompt)
     elif settings.prompt_backend == "none":
         pass
 
@@ -803,6 +821,10 @@ async def zap(data: dict):
         fal_api_key=settings.fal_api_key,
         together_api_key=settings.together_api_key,
         fal_model=settings.fal_model,
+        codex_cmd=settings.codex_cmd,
+        codex_model=settings.codex_model,
+        ollama_url=settings.ollama_url,
+        ollama_model=settings.ollama_model,
     )
 
     seed_source = "api"
