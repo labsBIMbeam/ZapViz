@@ -5,6 +5,7 @@ import base64
 import io
 import math
 import os
+import queue
 import sys
 import threading
 import time
@@ -16,7 +17,7 @@ import uvicorn
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response, StreamingResponse
-from PIL import Image
+from PIL import Image, ImageEnhance
 
 sys.path.append(os.path.join(os.path.dirname(__file__), "..", ".."))
 from utils.wrapper import StreamDiffusionWrapper
@@ -24,10 +25,10 @@ from utils.wrapper import StreamDiffusionWrapper
 
 @asynccontextmanager
 async def lifespan(app):
-    """Initialize pipeline and start generation thread."""
+    """Initialize pipeline and start the prep/GPU/encode pipeline threads."""
     init_wrapper()
-    thread = threading.Thread(target=generation_loop, daemon=True)
-    thread.start()
+    for target in (prep_loop, gpu_loop, encode_loop):
+        threading.Thread(target=target, daemon=True).start()
     print(f"[stream] MJPEG stream at http://0.0.0.0:7860/stream")
     yield
 
@@ -116,9 +117,66 @@ def init_wrapper():
     print("[stream] Pipeline ready")
 
 
-def generation_loop():
-    """Generate frames continuously."""
-    global latest_jpeg, latest_frame_id, current_frame, fps_value, prompt_dirty
+# ─── Generation pipeline ───
+#
+# Three stages in separate threads so the GPU never waits on CPU work:
+#   prep_loop   — blend base + newest output, apply noise, one frame ahead
+#   gpu_loop    — StreamDiffusion inference (the only wrapper owner)
+#   encode_loop — JPEG encoding, off the critical path
+# Feedback intentionally trails by one frame (prep uses the newest *completed*
+# output while the GPU renders the next one) — invisible in a drifting loop,
+# and it is what lets prep and inference overlap. NumPy/PIL/CUDA all release
+# the GIL, so the stages genuinely run in parallel.
+
+input_q: queue.Queue = queue.Queue(maxsize=1)   # blocking put = one frame ahead, no stale buildup
+encode_q: queue.Queue = queue.Queue(maxsize=2)  # drop-oldest if the encoder ever falls behind
+
+
+def apply_noise(img: Image.Image, strength: float) -> Image.Image:
+    """Pixel shift + brightness pulse + additive noise in a few int16 passes (no float64)."""
+    pulse = 1.0 + strength * 2.0 * math.sin(time.time() * 1.5)
+    img = ImageEnhance.Brightness(img).enhance(pulse)
+
+    max_shift = max(1, int(strength * 80))
+    dx = np.random.randint(-max_shift, max_shift + 1)
+    dy = np.random.randint(-max_shift, max_shift + 1)
+    arr = np.asarray(img, dtype=np.int16)
+    if dx or dy:
+        arr = np.roll(arr, (dy, dx), axis=(0, 1))
+
+    amp = int(strength * 255)
+    if amp:
+        arr = arr + np.random.randint(-amp, amp + 1, arr.shape, dtype=np.int16)
+    np.clip(arr, 0, 255, out=arr)
+    return Image.fromarray(arr.astype(np.uint8))
+
+
+def prep_loop():
+    """Build the next input frame from the newest completed output."""
+    while True:
+        try:
+            frame = current_frame
+            if wrapper is None or frame is None:
+                time.sleep(0.05)
+                continue
+
+            if feedback_strength < 1.0 and base_image is not None:
+                input_img = Image.blend(base_image, frame, feedback_strength)
+            else:
+                input_img = frame
+
+            if noise_strength > 0:
+                input_img = apply_noise(input_img, noise_strength)
+
+            input_q.put(input_img)
+        except Exception as e:
+            print(f"[stream] prep error: {e}")
+            time.sleep(0.1)
+
+
+def gpu_loop():
+    """Run StreamDiffusion on prepped frames; owns the wrapper and prompt changes."""
+    global current_frame, fps_value, prompt_dirty
 
     frame_count = 0
     last_fps_time = time.time()
@@ -149,43 +207,16 @@ def generation_loop():
                             break
                 print(f"[stream] Prompt updated: {current_prompt}")
 
-            # Blend previous output with base image
-            if feedback_strength < 1.0 and base_image is not None:
-                input_img = Image.blend(base_image, current_frame, feedback_strength)
-            else:
-                input_img = current_frame
-
-            # Per-frame noise perturbation
-            if noise_strength > 0:
-                max_shift = max(1, int(noise_strength * 80))
-                dx = np.random.randint(-max_shift, max_shift + 1)
-                dy = np.random.randint(-max_shift, max_shift + 1)
-                arr = np.array(input_img)
-                arr = np.roll(arr, dx, axis=1)
-                arr = np.roll(arr, dy, axis=0)
-
-                t = time.time()
-                pulse = 1.0 + noise_strength * 2.0 * math.sin(t * 1.5)
-                arr = np.clip(arr.astype(np.float32) * pulse, 0, 255)
-
-                noise = np.random.randint(
-                    -int(noise_strength * 255),
-                    int(noise_strength * 255) + 1,
-                    (512, 512, 3), dtype=np.int16,
-                )
-                arr = np.clip(arr.astype(np.int16) + noise, 0, 255)
-                input_img = Image.fromarray(arr.astype(np.uint8))
-
-            # Generate
+            input_img = input_q.get()
             output = wrapper(image=input_img)
             current_frame = output
 
-            # Encode JPEG
-            buf = io.BytesIO()
-            output.save(buf, format="JPEG", quality=75)
-            with frame_lock:
-                latest_jpeg = buf.getvalue()
-                latest_frame_id += 1
+            if encode_q.full():
+                try:
+                    encode_q.get_nowait()
+                except queue.Empty:
+                    pass
+            encode_q.put(output)
 
             frame_count += 1
             now = time.time()
@@ -195,7 +226,24 @@ def generation_loop():
                 last_fps_time = now
 
         except Exception as e:
-            print(f"[stream] Error: {e}")
+            print(f"[stream] gpu error: {e}")
+            time.sleep(0.1)
+
+
+def encode_loop():
+    """JPEG-encode finished frames for /frame and /stream."""
+    global latest_jpeg, latest_frame_id
+
+    while True:
+        try:
+            output = encode_q.get()
+            buf = io.BytesIO()
+            output.save(buf, format="JPEG", quality=75)
+            with frame_lock:
+                latest_jpeg = buf.getvalue()
+                latest_frame_id += 1
+        except Exception as e:
+            print(f"[stream] encode error: {e}")
             time.sleep(0.1)
 
 
