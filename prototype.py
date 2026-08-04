@@ -1340,9 +1340,31 @@ async def docker_restart():
     return {"status": "error", "detail": out}
 
 
+async def _built_engine_owners() -> set[str]:
+    """HF owner dirs that have a compiled TensorRT engine in the mounted engines cache.
+
+    Engine builds abort on the current driver, so a model without a prebuilt engine
+    cannot be switched to — it would crash-loop the container on every boot.
+    """
+    proc = await asyncio.create_subprocess_exec(
+        "wsl", "-d", "Ubuntu", "--", "bash", "-c",
+        f"find {DOCKER_ENGINES_CACHE} -name '*.engine' -printf '%P\\n' 2>/dev/null",
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+    )
+    try:
+        stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=8)
+    except TimeoutError:
+        proc.kill()
+        return set()
+    # paths look like: Owner/Name--lcm_lora-True--.../unet.engine
+    return {line.split("/")[0] + "/" + line.split("/")[1].split("--")[0]
+            for line in stdout.decode().strip().split("\n")
+            if line.count("/") >= 2}
+
+
 @app.get("/api/models")
 async def list_models():
-    """List available model presets with download status."""
+    """List available model presets with download and engine-build status."""
     # Check which models are already downloaded in HF cache (read from disk, not container)
     downloaded = set()
     proc = await asyncio.create_subprocess_exec(
@@ -1359,11 +1381,15 @@ async def list_models():
                 downloaded.add(hf_id)
     except (asyncio.TimeoutError, Exception):
         pass
+    engines = await _built_engine_owners()
     models = {}
     for k, v in MODEL_PRESETS.items():
+        has_engine = v["MODEL"] in engines
         models[k] = {
             "label": v["label"],
             "downloaded": v["MODEL"] in downloaded,
+            "engine": has_engine,
+            "ready": v["MODEL"] in downloaded and has_engine,
         }
     return {"models": models}
 
@@ -1395,6 +1421,20 @@ async def switch_model(data: dict):
 
     preset = MODEL_PRESETS[preset_name]
     model = preset["MODEL"]
+
+    # Without a prebuilt engine the container crash-loops instead of building one,
+    # taking the party screen down with it. Refuse unless explicitly forced.
+    if not data.get("force"):
+        engines = await _built_engine_owners()
+        if engines and model not in engines:
+            logger.warning("Refusing switch to %s: no compiled TensorRT engine", model)
+            return {
+                "status": "error",
+                "reason": f"{preset['label']} has no compiled TensorRT engine — "
+                "switching would crash-loop the stream. Engine builds are broken on "
+                "this driver; use a model marked ready.",
+            }
+
     logger.info("Switching model to %s (%s)", preset_name, model)
 
     # Stop and remove old container
