@@ -230,8 +230,8 @@ input[type=range]::-webkit-slider-thumb:hover{background:var(--sel)}
         </div>
         <div id="mon-view">
           <img id="mon-img" alt="">
-          <div id="nosignal"><b>NO SIGNAL</b><span class="lbl">streamdiffusion offline</span>
-            <button onclick="startDocker()" style="margin-top:4px">START DOCKER</button></div>
+          <div id="nosignal"><b id="ns-title">NO SIGNAL</b><span class="lbl" id="ns-sub">streamdiffusion offline</span>
+            <button id="ns-start" onclick="startDocker()" style="margin-top:4px">START DOCKER</button></div>
         </div>
         <div id="mon-stats">
           <span>FPS <b id="st-fps">--</b></span>
@@ -803,15 +803,32 @@ async function pollStatus(){
     $('st-fb').textContent=d.feedback!=null?(+d.feedback).toFixed(2):'--';
     $('st-ns').textContent=d.noise!=null?(+d.noise).toFixed(3):'--';
     if(streamReady!==wasReady)applyMonitor();
+    updateNoSignal();
   }catch{streamReady=false;$('led-stream').className='led err'}
 }
+let dockerUp=false;
 async function pollDocker(){
   try{
     const d=await (await fetch('/api/docker/status')).json();
-    const up=d.status==='running';
-    $('led-docker').className='led '+(up?'ok':'err');
+    dockerUp=d.status==='running';
+    $('led-docker').className='led '+(dockerUp?'ok':'err');
     $('docker-lbl').textContent='DOCKER '+(d.status||'?').toUpperCase();
+    updateNoSignal();
   }catch{}
+}
+// Container boots for ~5 min with no output — a Restart click during that window
+// SIGKILLs the load and starts over, so tell the operator to leave it alone.
+function updateNoSignal(){
+  if(streamReady)return;
+  if(dockerUp){
+    $('ns-title').textContent='PIPELINE BOOTING';
+    $('ns-sub').textContent='tensorrt load takes ~5 min — do not restart';
+    $('ns-start').style.display='none';
+  }else{
+    $('ns-title').textContent='NO SIGNAL';
+    $('ns-sub').textContent='streamdiffusion offline';
+    $('ns-start').style.display='';
+  }
 }
 async function pollModel(){
   try{
