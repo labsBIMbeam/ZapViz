@@ -17,7 +17,7 @@ import uvicorn
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response, StreamingResponse
-from PIL import Image, ImageEnhance
+from PIL import Image
 
 sys.path.append(os.path.join(os.path.dirname(__file__), "..", ".."))
 from utils.wrapper import StreamDiffusionWrapper
@@ -27,7 +27,7 @@ from utils.wrapper import StreamDiffusionWrapper
 async def lifespan(app):
     """Initialize pipeline and start the prep/GPU/encode pipeline threads."""
     init_wrapper()
-    for target in (prep_loop, gpu_loop, encode_loop):
+    for target in (gpu_loop, encode_loop):
         threading.Thread(target=target, daemon=True).start()
     print(f"[stream] MJPEG stream at http://0.0.0.0:7860/stream")
     yield
@@ -46,6 +46,11 @@ negative_prompt = os.environ.get(
 )
 base_image: Image.Image | None = None
 current_frame: Image.Image | None = None
+# GPU-resident copies of the feedback loop. Blending and noise used to run on the
+# CPU with PIL/NumPy, which forced a download-convert-upload round trip per frame
+# and pinned the GIL; keeping them as tensors leaves the pixels on the card.
+base_tensor: "torch.Tensor | None" = None
+current_tensor: "torch.Tensor | None" = None
 latest_jpeg: bytes = b""
 latest_frame_id = 0
 frame_lock = threading.Lock()
@@ -65,6 +70,30 @@ target_fps = float(os.environ.get("TARGET_FPS", "0"))
 def create_base_image() -> Image.Image:
     """Pure black fallback."""
     return Image.new("RGB", (512, 512), (0, 0, 0))
+
+
+# ─── GPU tensor helpers ───
+#
+# Everything in the loop is a [1,3,512,512] tensor in [0,1] on the GPU.
+# StreamDiffusion's own pipeline returns [-1,1] and its image_processor expects
+# [0,1] for tensors, so [0,1] is the one representation that needs no conversion
+# at either boundary.
+
+
+def pil_to_tensor(img: Image.Image) -> "torch.Tensor":
+    """PIL RGB → [1,3,H,W] float tensor in [0,1] on the GPU.
+
+    Must be contiguous: permute leaves a strided view, and TensorRT binds raw
+    device pointers, so a non-contiguous input aborts the process natively.
+    """
+    arr = np.array(img.convert("RGB").resize((512, 512)), dtype=np.uint8)
+    t = torch.from_numpy(arr).to(device="cuda")
+    return t.permute(2, 0, 1).unsqueeze(0).to(torch.float16).div_(255.0).contiguous()
+
+
+def tensor_to_array(t: "torch.Tensor") -> np.ndarray:
+    """[1,3,H,W] in [0,1] → HWC uint8 on the CPU, moving a third of the bytes float32 would."""
+    return t[0].clamp(0, 1).mul(255).round().to(torch.uint8).permute(1, 2, 0).contiguous().cpu().numpy()
 
 
 def init_wrapper():
@@ -110,6 +139,9 @@ def init_wrapper():
 
     base_image = create_base_image()
     current_frame = base_image.copy()
+    global base_tensor, current_tensor
+    base_tensor = pil_to_tensor(base_image)
+    current_tensor = base_tensor.clone()
 
     wrapper.prepare(
         prompt=current_prompt,
@@ -123,64 +155,47 @@ def init_wrapper():
 
 # ─── Generation pipeline ───
 #
-# Three stages in separate threads so the GPU never waits on CPU work:
-#   prep_loop   — blend base + newest output, apply noise, one frame ahead
-#   gpu_loop    — StreamDiffusion inference (the only wrapper owner)
-#   encode_loop — JPEG encoding, off the critical path
-# Feedback intentionally trails by one frame (prep uses the newest *completed*
-# output while the GPU renders the next one) — invisible in a drifting loop,
-# and it is what lets prep and inference overlap. NumPy/PIL/CUDA all release
-# the GIL, so the stages genuinely run in parallel.
+# Two threads:
+#   gpu_loop    — blend, noise and inference; sole owner of every GPU tensor
+#   encode_loop — JPEG encoding from CPU pixels, off the critical path
+# Blending used to run in its own thread to overlap with inference, which was
+# worth it while it was heavy NumPy work. On the GPU it costs microseconds, and
+# sharing tensors across threads let the allocator recycle memory a kernel was
+# still reading — a native abort with no traceback. One owner, no race.
 
-input_q: queue.Queue = queue.Queue(maxsize=1)   # blocking put = one frame ahead, no stale buildup
-encode_q: queue.Queue = queue.Queue(maxsize=2)  # drop-oldest if the encoder ever falls behind
+encode_q: queue.Queue = queue.Queue(maxsize=2)  # drop-oldest if the encoder falls behind
 
 
-def apply_noise(img: Image.Image, strength: float) -> Image.Image:
-    """Pixel shift + brightness pulse + additive noise in a few int16 passes (no float64)."""
+def apply_noise_gpu(t: "torch.Tensor", strength: float) -> "torch.Tensor":
+    """Pixel shift + brightness pulse + additive noise, entirely on the GPU."""
     pulse = 1.0 + strength * 2.0 * math.sin(time.time() * 1.5)
-    img = ImageEnhance.Brightness(img).enhance(pulse)
+    out = t * pulse
 
     max_shift = max(1, int(strength * 80))
-    dx = np.random.randint(-max_shift, max_shift + 1)
-    dy = np.random.randint(-max_shift, max_shift + 1)
-    arr = np.asarray(img, dtype=np.int16)
+    dx = int(np.random.randint(-max_shift, max_shift + 1))
+    dy = int(np.random.randint(-max_shift, max_shift + 1))
     if dx or dy:
-        arr = np.roll(arr, (dy, dx), axis=(0, 1))
+        out = torch.roll(out, shifts=(dy, dx), dims=(2, 3))
 
-    amp = int(strength * 255)
-    if amp:
-        arr = arr + np.random.randint(-amp, amp + 1, arr.shape, dtype=np.int16)
-    np.clip(arr, 0, 255, out=arr)
-    return Image.fromarray(arr.astype(np.uint8))
+    if strength > 0:
+        out = out + (torch.rand_like(out) * 2.0 - 1.0) * strength
+    return out.clamp_(0, 1).contiguous()
 
 
-def prep_loop():
-    """Build the next input frame from the newest completed output."""
-    while True:
-        try:
-            frame = current_frame
-            if wrapper is None or frame is None:
-                time.sleep(0.05)
-                continue
-
-            if feedback_strength < 1.0 and base_image is not None:
-                input_img = Image.blend(base_image, frame, feedback_strength)
-            else:
-                input_img = frame
-
-            if noise_strength > 0:
-                input_img = apply_noise(input_img, noise_strength)
-
-            input_q.put(input_img)
-        except Exception as e:
-            print(f"[stream] prep error: {e}")
-            time.sleep(0.1)
+def build_input(frame: "torch.Tensor") -> "torch.Tensor":
+    """Blend the last output toward the base image and agitate it. GPU only."""
+    if feedback_strength < 1.0 and base_tensor is not None:
+        input_t = torch.lerp(base_tensor, frame, feedback_strength)
+    else:
+        input_t = frame
+    if noise_strength > 0:
+        input_t = apply_noise_gpu(input_t, noise_strength)
+    return input_t.contiguous()
 
 
 def gpu_loop():
     """Run StreamDiffusion on prepped frames; owns the wrapper and prompt changes."""
-    global current_frame, fps_value, prompt_dirty
+    global current_tensor, fps_value, prompt_dirty
 
     frame_count = 0
     last_fps_time = time.time()
@@ -202,26 +217,38 @@ def gpu_loop():
                 )
                 prompt_dirty = False
                 # Warmup frames to flush stale latents
-                warmup_img = current_frame if current_frame is not None else base_image
-                if warmup_img is not None:
+                warmup = current_tensor if current_tensor is not None else base_tensor
+                if warmup is not None:
                     for _ in range(3):
                         try:
-                            wrapper(image=warmup_img)
+                            wrapper.stream(warmup)
                         except Exception:
                             break
                 print(f"[stream] Prompt updated: {current_prompt}")
 
-            input_img = input_q.get()
+            frame = current_tensor
+            if frame is None:
+                time.sleep(0.05)
+                continue
             started = time.time()
-            output = wrapper(image=input_img)
-            current_frame = output
+            input_t = build_input(frame)
+            # Call the pipeline directly: wrapper.__call__ would postprocess to PIL
+            # and then re-preprocess our own tensor on the way back in.
+            # .contiguous() is not optional — TensorRT reads raw device pointers.
+            out = wrapper.stream(input_t)
+            output = out.div(2).add(0.5).clamp_(0, 1).contiguous()  # pipeline gives [-1,1]
+            current_tensor = output
 
+            # Hand the encoder plain CPU pixels: a GPU tensor read from another
+            # thread can be freed and its memory reused mid-copy, which aborts the
+            # process natively with no Python traceback.
+            rgb = tensor_to_array(output)
             if encode_q.full():
                 try:
                     encode_q.get_nowait()
                 except queue.Empty:
                     pass
-            encode_q.put(output)
+            encode_q.put(rgb)
 
             frame_count += 1
             now = time.time()
@@ -243,14 +270,16 @@ def gpu_loop():
 
 
 def encode_loop():
-    """JPEG-encode finished frames for /frame and /stream."""
-    global latest_jpeg, latest_frame_id
+    """Download finished frames and JPEG-encode them for /frame and /stream."""
+    global latest_jpeg, latest_frame_id, current_frame
 
     while True:
         try:
-            output = encode_q.get()
+            rgb = encode_q.get()
+            img = Image.fromarray(rgb)
+            current_frame = img  # kept for /api/status consumers
             buf = io.BytesIO()
-            output.save(buf, format="JPEG", quality=75)
+            img.save(buf, format="JPEG", quality=75)
             with frame_lock:
                 latest_jpeg = buf.getvalue()
                 latest_frame_id += 1
@@ -303,12 +332,14 @@ async def update_prompt(data: dict):
 
 @app.post("/api/image")
 async def update_base_image(data: dict):
-    global base_image, current_frame
+    global base_image, current_frame, base_tensor, current_tensor
     b64 = data.get("image_base64", "")
     if b64:
         img_bytes = base64.b64decode(b64)
         base_image = Image.open(io.BytesIO(img_bytes)).convert("RGB").resize((512, 512))
         current_frame = base_image.copy()
+        base_tensor = pil_to_tensor(base_image)
+        current_tensor = base_tensor.clone()
         return {"status": "ok"}
     return {"status": "error", "reason": "no image_base64"}
 
@@ -361,9 +392,10 @@ async def update_target_fps(data: dict):
 
 @app.post("/api/reset")
 async def reset_frame():
-    global current_frame
-    if base_image is not None:
+    global current_frame, current_tensor
+    if base_image is not None and base_tensor is not None:
         current_frame = base_image.copy()
+        current_tensor = base_tensor.clone()
         return {"status": "ok"}
     return {"status": "error", "reason": "no base image"}
 
