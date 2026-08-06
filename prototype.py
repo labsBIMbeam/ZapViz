@@ -1125,8 +1125,9 @@ async def proxy_stream():
 @app.get("/frame")
 async def proxy_frame():
     """Proxy single frame from StreamDiffusion."""
-    from fastapi.responses import RedirectResponse
-    return RedirectResponse(f"{STREAM_URL}/frame", status_code=307)
+    async with httpx.AsyncClient(timeout=5) as client:
+        resp = await client.get(f"{STREAM_URL}/frame")
+        return Response(content=resp.content, media_type="image/jpeg")
 
 
 # ─── Docker control (StreamDiffusion container via WSL) ───
@@ -1518,18 +1519,29 @@ body{background:#0a0a0a;color:#e0e0e0;font-family:system-ui,sans-serif;padding:1
 h1{font-size:1.2rem;color:var(--o);margin-bottom:12px;font-weight:500}
 .bar{display:flex;gap:8px;align-items:center;margin-bottom:12px;flex-wrap:wrap}
 .bar a{color:var(--o);text-decoration:none;font-size:.8rem}
-.bar button{font-size:.7rem;padding:4px 10px;border:1px solid #333;border-radius:4px;background:#1a1a1a;color:var(--t);cursor:pointer}
+.bar button,.bar label{font-size:.7rem;padding:4px 10px;border:1px solid #333;border-radius:4px;background:#1a1a1a;color:var(--t);cursor:pointer}
 .bar button:hover{opacity:.8}
 .bar .bd{background:#600;color:#fff}
 #upload{display:none}
-.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(100px,1fr));gap:5px}
-.card{background:#111;border:1px solid #222;border-radius:4px;overflow:hidden;position:relative;transition:border-color .2s}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:8px}
+.card{background:#111;border:1px solid #222;border-radius:6px;overflow:hidden;cursor:pointer;position:relative;transition:border-color .2s}
 .card:hover{border-color:var(--o)}
-.card.active{border-color:var(--o);box-shadow:0 0 8px rgba(247,147,26,0.4)}
-.card img{width:100%;aspect-ratio:1;object-fit:cover;display:block;cursor:pointer}
-.card .x{position:absolute;top:2px;right:2px;width:16px;height:16px;background:rgba(100,0,0,0.8);color:#fff;border:none;border-radius:50%;font-size:.55rem;cursor:pointer;display:none;align-items:center;justify-content:center;line-height:1}
-.card:hover .x{display:flex}
-.card .info{padding:3px 4px;font-size:.55rem;color:var(--d);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.card.selected{border-color:#f00;opacity:0.6}
+.card img{width:100%;aspect-ratio:1;object-fit:cover;display:block}
+.card .info{padding:6px;font-size:.6rem}
+.card .info .prompt{color:var(--t);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.card .info .meta{color:var(--d);margin-top:2px}
+.card .info .sats{color:var(--o)}
+.preview{position:fixed;top:0;left:0;width:100%;height:100%;background:rgba(0,0,0,0.9);z-index:100;display:none;align-items:center;justify-content:center;flex-direction:column;gap:12px;cursor:pointer}
+.preview.show{display:flex}
+.preview img{max-width:90vw;max-height:75vh;border-radius:8px}
+.preview .det{color:var(--t);font-size:.8rem;text-align:center;max-width:80vw}
+.preview .det .sats{color:var(--o);font-weight:bold}
+.preview .acts{display:flex;gap:8px}
+.preview .acts button{padding:6px 16px;border:1px solid #333;border-radius:4px;background:#1a1a1a;color:var(--t);cursor:pointer;font-size:.75rem}
+.preview .acts button:hover{opacity:.8}
+.preview .acts .bd{background:#600;color:#fff}
+.preview .acts .replay{background:var(--o);color:#000}
 </style></head><body>
 <div class="bar">
   <h1>ZapViz Gallery</h1>
@@ -1537,51 +1549,86 @@ h1{font-size:1.2rem;color:var(--o);margin-bottom:12px;font-weight:500}
   <button onclick="document.getElementById('upload').click()">Upload</button>
   <input type="file" id="upload" accept="image/*" multiple onchange="uploadFiles(this.files)">
   <button class="bd" onclick="deleteSelected()">Delete Selected</button>
-  <span id="status" style="font-size:.65rem;color:var(--d);margin-left:auto"></span>
+  <label style="font-size:.65rem;color:var(--d);display:flex;align-items:center;gap:3px;margin-left:auto">
+    <input type="checkbox" id="gal-auto" onchange="toggleGalAuto()" style="accent-color:var(--o)"> Auto-rotate every
+    <input type="number" id="gal-sec" value="30" min="5" max="300" step="5" style="width:50px;background:#1a1a1a;border:1px solid #333;color:var(--o);border-radius:3px;padding:1px;font-size:.65rem;text-align:center">s
+  </label>
+  <span id="status" style="font-size:.65rem;color:var(--d)"></span>
 </div>
 <div class="grid" id="grid"></div>
+<div class="preview" id="preview" onclick="closePreview()">
+  <img id="pv-img" src="">
+  <div class="det">
+    <div id="pv-prompt"></div>
+    <div><span class="sats" id="pv-sats"></span> <span id="pv-time"></span></div>
+  </div>
+  <div class="acts" onclick="event.stopPropagation()">
+    <button class="replay" onclick="replayPreview()">Replay</button>
+    <button class="bd" onclick="deletePreview()">Delete</button>
+  </div>
+</div>
 <script>
-let items=[],activeFile='';
+let items=[],selected=new Set(),previewItem=null;
 
 async function load(){
   const r=await fetch('/api/gallery');const d=await r.json();
   items=d.gallery||[];
   const g=document.getElementById('grid');g.innerHTML='';
   items.slice().reverse().forEach(e=>{
-    const c=document.createElement('div');c.className='card';
-    if(e.filename===activeFile)c.classList.add('active');
-    const img=document.createElement('img');img.src='/api/thumb/'+e.filename;img.loading='lazy';
-    img.title=e.prompt||e.filename;
-    img.onclick=()=>replay(e,c);
-    const x=document.createElement('button');x.className='x';x.textContent='x';
-    x.onclick=(ev)=>{ev.stopPropagation();del(e.filename)};
+    const c=document.createElement('div');c.className='card';c.dataset.fn=e.filename;
+    if(selected.has(e.filename))c.classList.add('selected');
+    const img=document.createElement('img');img.src='/gallery/'+e.filename;img.loading='lazy';
     const info=document.createElement('div');info.className='info';
-    info.textContent=e.prompt||e.raw_prompt||'(no prompt)';
-    c.appendChild(img);c.appendChild(x);c.appendChild(info);
+    const pr=document.createElement('div');pr.className='prompt';pr.textContent=e.prompt||e.raw_prompt||'(no prompt)';
+    const meta=document.createElement('div');meta.className='meta';
+    const ago=e.timestamp?Math.round((Date.now()-e.timestamp)/60000):0;
+    meta.innerHTML=(e.sats?'<span class="sats">'+e.sats+' sats</span> · ':'')+
+      (ago<1?'just now':ago<60?ago+'m ago':Math.round(ago/60)+'h ago');
+    info.appendChild(pr);info.appendChild(meta);
+    c.appendChild(img);c.appendChild(info);
+    c.onclick=(ev)=>{
+      if(ev.shiftKey){toggleSelect(e.filename,c);return}
+      openPreview(e)};
     g.appendChild(c)});
   document.getElementById('status').textContent=items.length+' images';
 }
 
-async function replay(e,card){
-  activeFile=e.filename;
-  document.querySelectorAll('.card').forEach(c=>c.classList.remove('active'));
-  card.classList.add('active');
-  await fetch('/api/replay',{method:'POST',headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({filename:e.filename})});
-  document.getElementById('status').textContent='Sent: '+(e.prompt||e.filename);
+function toggleSelect(fn,card){
+  if(selected.has(fn)){selected.delete(fn);card.classList.remove('selected')}
+  else{selected.add(fn);card.classList.add('selected')}
 }
 
-async function del(fn){
+function openPreview(e){
+  previewItem=e;
+  document.getElementById('pv-img').src='/gallery/'+e.filename;
+  document.getElementById('pv-prompt').textContent=e.prompt||e.raw_prompt||'(no prompt)';
+  document.getElementById('pv-sats').textContent=e.sats?e.sats+' sats':'';
+  const ago=e.timestamp?Math.round((Date.now()-e.timestamp)/60000):0;
+  document.getElementById('pv-time').textContent=ago<1?'just now':ago<60?ago+'m ago':Math.round(ago/60)+'h ago';
+  document.getElementById('preview').classList.add('show');
+}
+function closePreview(){document.getElementById('preview').classList.remove('show');previewItem=null}
+
+async function replayPreview(){
+  if(!previewItem)return;
+  await fetch('/api/replay',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({filename:previewItem.filename})});
+  document.getElementById('status').textContent='Replaying: '+(previewItem.prompt||previewItem.filename);
+}
+
+async function deletePreview(){
+  if(!previewItem||!confirm('Delete this image?'))return;
   await fetch('/api/gallery/delete',{method:'POST',headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({filename:fn})});
-  load();
+    body:JSON.stringify({filename:previewItem.filename})});
+  closePreview();load();
 }
 
 async function deleteSelected(){
-  const cards=document.querySelectorAll('.card.active');
-  if(!cards.length){document.getElementById('status').textContent='Click images to select, then delete';return}
-  if(!confirm('Delete active image?'))return;
-  if(activeFile){await del(activeFile);activeFile=''}
+  if(!selected.size||!confirm('Delete '+selected.size+' images?'))return;
+  for(const fn of selected){
+    await fetch('/api/gallery/delete',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({filename:fn})})}
+  selected.clear();load();
 }
 
 async function uploadFiles(files){
@@ -1593,6 +1640,22 @@ async function uploadFiles(files){
 }
 
 load();
+
+let galAutoTimer=null;
+function toggleGalAuto(){
+  if(document.getElementById('gal-auto').checked){runGalAuto()}
+  else{clearTimeout(galAutoTimer);galAutoTimer=null}
+}
+async function runGalAuto(){
+  if(!document.getElementById('gal-auto').checked)return;
+  if(items.length){
+    const e=items[Math.floor(Math.random()*items.length)];
+    await fetch('/api/replay',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({filename:e.filename})});
+    document.getElementById('status').textContent='Auto: '+(e.prompt||e.filename)}
+  const sec=parseInt(document.getElementById('gal-sec').value)||30;
+  galAutoTimer=setTimeout(runGalAuto,sec*1000);
+}
 </script></body></html>"""
 
 
@@ -2292,6 +2355,17 @@ function setPreviewFromEntry(entry,label){
   }
 }
 
+async function pollActiveBuild(){
+  if(window._pvBrowsing)return;
+  try{
+    const r=await fetch('/api/active_build');
+    const d=await r.json();
+    const entry=d.entry||null;
+    if(entry&&entry.filename===_activeBuildFilename)return;
+    setPreviewFromEntry(entry,'active');
+  }catch{}
+}
+
 function pvShowIdx(){
   if(!_pvGallery.length)return;
   if(_pvIdx<0)_pvIdx=_pvGallery.length-1;
@@ -2620,6 +2694,7 @@ const grade=document.getElementById('grade'),grain=document.getElementById('grai
 const flash=document.getElementById('flash');
 const waveCv=document.getElementById('wave'),wCtx=waveCv.getContext('2d');
 let currentPrompt='';
+let bgRefreshTimer=null;
 
 // Audio
 let audioCtx=null,analyser=null,audioOn=false;
@@ -2906,6 +2981,7 @@ async function poll(){try{
     // Keep one direct MJPEG stream for the foreground only.
     if(!main.src.includes('/stream')){main.src=DS+'/stream';
       main.onerror=()=>{setTimeout(()=>{main.src='';setTimeout(()=>{main.src=DS+'/stream'},1000)},2000)}}
+    ensureBackgroundRefresh();
     document.getElementById('info').textContent=(d.fps||0)+' FPS'+(audioOn?' | Audio ON':' | Click for audio | F=fullscreen');
     if(d.prompt&&d.prompt!==currentPrompt){
       const isFirst=!currentPrompt;
