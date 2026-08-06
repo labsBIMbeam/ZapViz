@@ -1,0 +1,918 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ZapViz Deck</title>
+<style>
+/* ─── Resolume-style dark theme ─── */
+*{margin:0;padding:0;box-sizing:border-box;user-select:none}
+:root{
+  --bg:#151515;--panel:#1e1e1e;--panel2:#242424;--cell:#2b2b2b;--cell-hi:#363636;
+  --line:#3a3a3a;--line2:#484848;--txt:#c9c9c9;--dim:#7d7d7d;
+  --play:#3ddc63;--sel:#f7931a;--btc:#f7931a;--err:#e05555;
+  --lyr-fx:#b48cff;--lyr-prompts:#5ad1ff;--lyr-scenes:#ffd75a;--lyr-zaps:#f7931a;
+}
+html,body{height:100%}
+body{background:var(--bg);color:var(--txt);font-family:"Segoe UI",system-ui,sans-serif;
+  font-size:12px;display:flex;flex-direction:column;overflow:hidden}
+.lbl{font-size:.58rem;letter-spacing:.12em;text-transform:uppercase;color:var(--dim)}
+button{font:inherit;color:var(--txt);background:var(--cell);border:1px solid var(--line);
+  border-radius:2px;cursor:pointer;padding:3px 8px}
+button:hover{background:var(--cell-hi)}
+button.on{background:var(--sel);border-color:var(--sel);color:#000;font-weight:700}
+input[type=text],textarea{font:inherit;background:#111;color:var(--txt);
+  border:1px solid var(--line);border-radius:2px;padding:4px 6px}
+input[type=text]:focus,textarea:focus{outline:none;border-color:var(--sel)}
+
+/* horizontal range */
+input[type=range]{-webkit-appearance:none;appearance:none;height:4px;background:#111;
+  border:1px solid #000;border-radius:2px;cursor:pointer}
+input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;appearance:none;width:9px;height:16px;
+  background:#8a8a8a;border:1px solid #000;border-radius:1px}
+input[type=range]::-webkit-slider-thumb:hover{background:var(--sel)}
+
+/* ─── Top bar ─── */
+#topbar{display:flex;align-items:center;gap:14px;background:var(--panel);
+  border-bottom:1px solid #000;padding:5px 10px;flex:0 0 auto}
+#logo{font-weight:800;font-size:.95rem;color:var(--btc);letter-spacing:.06em}
+#logo small{color:var(--dim);font-weight:400;letter-spacing:.2em;margin-left:4px}
+.tb-group{display:flex;align-items:center;gap:6px;padding:0 10px;border-left:1px solid var(--line)}
+#bpm-val{font-size:1.05rem;font-weight:700;color:var(--txt);min-width:52px;text-align:right;
+  font-variant-numeric:tabular-nums}
+.led{width:8px;height:8px;border-radius:50%;background:#444;display:inline-block}
+.led.ok{background:var(--play);box-shadow:0 0 6px var(--play)}
+.led.err{background:var(--err)}
+#tb-links{margin-left:auto;display:flex;gap:6px}
+#tb-links a{color:var(--dim);text-decoration:none;font-size:.65rem;padding:3px 8px;
+  border:1px solid var(--line);border-radius:2px}
+#tb-links a:hover{color:var(--sel);border-color:var(--sel)}
+
+/* ─── Main split ─── */
+#main{display:flex;flex:1 1 auto;min-height:0}
+#deck{display:flex;flex-direction:column;flex:1 1 auto;min-width:0}
+
+/* ─── Clip grid ─── */
+#grid-wrap{flex:1 1 auto;overflow:auto;padding:8px 8px 4px 8px;min-height:0}
+#grid{display:grid;grid-template-columns:110px repeat(var(--cols),86px);gap:3px;width:max-content}
+.col-head{height:18px;background:var(--panel2);border:1px solid var(--line);border-radius:2px;
+  display:flex;align-items:center;justify-content:center;font-size:.6rem;color:var(--dim);
+  cursor:pointer;position:relative}
+.col-head:hover{border-color:var(--sel);color:var(--sel)}
+.col-head.fired{background:var(--play);color:#000;font-weight:700}
+#corner{display:flex;align-items:center;justify-content:flex-end;padding-right:6px}
+
+.strip{background:var(--panel2);border:1px solid var(--line);border-radius:2px;
+  padding:4px 6px;display:flex;flex-direction:column;gap:3px;justify-content:center}
+.strip .name{font-size:.62rem;font-weight:700;letter-spacing:.08em}
+.strip .row{display:flex;gap:4px;align-items:center}
+.strip button{font-size:.55rem;padding:1px 5px}
+.strip button.byp.on{background:var(--err);border-color:var(--err);color:#fff}
+.strip input[type=range]{flex:1;min-width:0}
+.strip .meter{height:3px;background:#111;border-radius:1px;overflow:hidden}
+.strip .meter i{display:block;height:100%;width:0;background:var(--play);transition:width .15s}
+
+.clip{height:64px;background:var(--cell);border:1px solid var(--line);border-radius:2px;
+  position:relative;cursor:pointer;overflow:hidden;display:flex;flex-direction:column;
+  justify-content:flex-end}
+.clip:hover{border-color:var(--line2);background:var(--cell-hi)}
+.clip .thumb{position:absolute;inset:0;background-size:cover;background-position:center;opacity:.85}
+.clip .cname{position:relative;background:rgba(10,10,10,.82);padding:2px 4px;font-size:.58rem;
+  line-height:1.25;max-height:26px;overflow:hidden;border-top:1px solid rgba(255,255,255,.06)}
+.clip .badge{position:absolute;top:2px;right:2px;background:rgba(0,0,0,.7);color:var(--btc);
+  font-size:.55rem;padding:0 4px;border-radius:2px}
+.clip .pin{position:absolute;top:2px;left:2px;width:6px;height:6px;border-radius:50%}
+.clip.playing{border-color:var(--play);box-shadow:0 0 0 1px var(--play) inset}
+.clip.playing .cname{color:var(--play)}
+.clip.playing::after{content:"▶";position:absolute;top:2px;left:4px;color:var(--play);
+  font-size:.6rem;text-shadow:0 0 4px #000}
+.clip.sel{border-color:var(--sel);box-shadow:0 0 0 1px var(--sel) inset}
+.clip.ghost{opacity:.35;cursor:default;border-style:dashed}
+.clip.add{align-items:center;justify-content:center;color:var(--dim);font-size:1.1rem;
+  border-style:dashed}
+.clip.add:hover{color:var(--sel);border-color:var(--sel)}
+.clip.firing{animation:fire .35s}
+@keyframes fire{0%{background:var(--play)}100%{background:var(--cell)}}
+.layer-bypassed .clip{opacity:.3}
+
+/* ─── Bottom panels ─── */
+#bottom{flex:0 0 236px;display:flex;gap:6px;padding:6px 8px 8px 8px;min-height:0;
+  border-top:1px solid #000;background:var(--panel)}
+.panel{background:var(--panel2);border:1px solid var(--line);border-radius:3px;
+  display:flex;flex-direction:column;min-width:0}
+.panel .head{padding:3px 8px;border-bottom:1px solid var(--line);display:flex;
+  align-items:center;gap:8px;flex:0 0 auto}
+.panel .body{flex:1 1 auto;overflow:auto;padding:6px 8px;min-height:0}
+
+/* Clip panel */
+#clip-panel{flex:0 0 240px}
+#cp-name{font-size:.78rem;font-weight:700}
+#cp-body textarea{width:100%;height:64px;resize:none;font-size:.68rem}
+#cp-body .row{display:flex;gap:5px;margin-top:5px;align-items:center}
+#cp-thumb{width:100%;height:70px;background-size:cover;background-position:center;
+  border:1px solid var(--line);border-radius:2px;margin-bottom:5px;display:none}
+#cp-trigger{background:var(--play);border-color:var(--play);color:#000;font-weight:700}
+#cp-trigger:hover{filter:brightness(1.15)}
+
+/* Monitor */
+#monitor{flex:1 1 auto}
+#mon-view{flex:1 1 auto;background:#000;position:relative;overflow:hidden;min-height:0}
+#mon-img{width:100%;height:100%;object-fit:contain;display:none}
+#nosignal{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;
+  justify-content:center;gap:6px;color:#555;
+  background:repeating-linear-gradient(0deg,#000 0 3px,#0a0a0a 3px 6px)}
+#nosignal b{font-size:1rem;letter-spacing:.35em;color:#666}
+#mon-stats{display:flex;gap:12px;align-items:center;padding:3px 8px;border-top:1px solid var(--line);
+  font-size:.62rem;color:var(--dim);flex:0 0 auto}
+#mon-stats b{color:var(--txt);font-weight:600}
+
+/* Composition panel */
+#comp-panel{flex:0 0 430px}
+#comp-body{display:flex;gap:10px}
+#sd-faders{display:flex;gap:8px;flex:0 0 auto}
+.fader{display:flex;flex-direction:column;align-items:center;gap:3px;width:40px}
+.fader .track{flex:1;width:26px;background:#111;border:1px solid #000;border-radius:2px;
+  position:relative;cursor:pointer;min-height:80px}
+.fader .fill{position:absolute;left:0;right:0;bottom:0;background:linear-gradient(0deg,#3a5f46,#3ddc63);
+  border-radius:1px;pointer-events:none}
+.fader .handle{position:absolute;left:-2px;right:-2px;height:8px;background:#999;
+  border:1px solid #000;border-radius:1px;pointer-events:none}
+.fader .val{font-size:.6rem;color:var(--txt);font-variant-numeric:tabular-nums}
+#fx-rack{flex:1 1 auto;overflow-y:auto;min-width:0}
+.fxrow{display:flex;align-items:center;gap:4px;padding:1px 0}
+.fxrow .tog{width:34px;flex:0 0 auto;font-size:.55rem;padding:1px 2px;text-align:center}
+.fxrow input[type=range]{flex:1;min-width:0}
+.fxrow .mm{width:26px;font-size:.55rem;background:#111;border:1px solid var(--line);
+  color:var(--dim);border-radius:2px;text-align:center;padding:1px 0}
+#hue-dots{display:flex;gap:2px;flex-wrap:wrap}
+.hdot{width:11px;height:11px;border-radius:50%;opacity:.25;cursor:pointer;border:1px solid #000}
+.hdot.on{opacity:1;box-shadow:0 0 4px currentColor}
+#comp-master{display:flex;flex-direction:column;gap:6px;flex:0 0 96px}
+#comp-master .box{border:1px solid var(--line);border-radius:2px;padding:4px;display:flex;
+  flex-direction:column;gap:3px}
+
+/* ─── Zap sidebar ─── */
+#zap-side{flex:0 0 168px;background:var(--panel);border-left:1px solid #000;display:flex;
+  flex-direction:column;padding:8px 8px;gap:6px;min-height:0}
+#qr{width:100%;aspect-ratio:1;background:#fff;border-radius:3px;object-fit:contain}
+#zap-totals{display:flex;justify-content:space-between;font-size:.68rem}
+#zap-totals b{color:var(--btc)}
+#zap-feed{flex:1 1 auto;overflow-y:auto;display:flex;flex-direction:column;gap:3px;min-height:0}
+.zf-item{background:var(--cell);border:1px solid var(--line);border-left:2px solid var(--btc);
+  border-radius:2px;padding:3px 5px;font-size:.6rem;cursor:pointer}
+.zf-item:hover{background:var(--cell-hi)}
+.zf-item .sats{color:var(--btc);font-weight:700}
+.zf-item .memo{color:var(--dim);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+
+/* Toast */
+#toast{position:fixed;bottom:14px;left:50%;transform:translateX(-50%);background:#000;
+  border:1px solid var(--line2);color:var(--txt);padding:5px 14px;border-radius:3px;
+  font-size:.7rem;opacity:0;transition:opacity .25s;pointer-events:none;z-index:99;max-width:70vw;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#toast.show{opacity:1}
+</style>
+</head>
+<body>
+
+<header id="topbar">
+  <div id="logo">⚡ ZAPVIZ<small>DECK</small></div>
+  <div class="tb-group">
+    <span class="lbl">BPM</span><span id="bpm-val">--</span>
+    <button id="tap-btn" onclick="tapTempo()">TAP</button>
+  </div>
+  <div class="tb-group">
+    <span class="led" id="led-stream"></span><span class="lbl" id="stream-lbl">STREAM</span>
+    <span class="led" id="led-docker"></span><span class="lbl" id="docker-lbl">DOCKER</span>
+  </div>
+  <div class="tb-group">
+    <span class="lbl">MODEL</span><span id="model-lbl" style="font-size:.65rem">--</span>
+  </div>
+  <div class="tb-group">
+    <button id="drift-btn" onclick="toggleDrift()">DRIFT</button>
+    <input type="range" id="drift-int" min="10" max="120" value="30" style="width:60px"
+      onchange="driftInterval()" title="Drift interval (s)">
+    <span class="lbl" id="drift-int-v">30s</span>
+  </div>
+  <div id="tb-links">
+    <a href="/" title="Classic control page">CONTROL</a>
+    <a href="/gallery-view">GALLERY</a>
+    <a href="/fullscreen" target="_blank">FULLSCREEN</a>
+    <a href="/beamer" target="_blank">BEAMER</a>
+  </div>
+</header>
+
+<div id="main">
+  <div id="deck">
+    <div id="grid-wrap"><div id="grid"></div></div>
+
+    <div id="bottom">
+      <!-- Selected clip -->
+      <div class="panel" id="clip-panel">
+        <div class="head"><span class="lbl">CLIP</span><span id="cp-name">none selected</span></div>
+        <div class="body" id="cp-body">
+          <div id="cp-thumb"></div>
+          <div id="cp-info" class="lbl" style="margin-bottom:5px">click a clip to select</div>
+          <textarea id="cp-text" style="display:none" spellcheck="false"></textarea>
+          <div class="row" id="cp-prompt-row" style="display:none">
+            <button id="cp-mode" onclick="toggleClipMode()" title="LLM: enhance via /api/zap · RAW: direct to SD">LLM</button>
+            <button onclick="savePromptClip()">SAVE</button>
+            <button onclick="deletePromptClip()" style="color:var(--err)">DEL</button>
+          </div>
+          <div class="row"><button id="cp-trigger" onclick="triggerSelected()" style="flex:1">TRIGGER ▶</button></div>
+        </div>
+      </div>
+
+      <!-- Monitor -->
+      <div class="panel" id="monitor">
+        <div class="head">
+          <span class="lbl">OUTPUT MONITOR</span>
+          <button id="mon-mode" onclick="toggleMonMode()" style="margin-left:auto;font-size:.55rem">PREVIEW</button>
+        </div>
+        <div id="mon-view">
+          <img id="mon-img" alt="">
+          <div id="nosignal"><b id="ns-title">NO SIGNAL</b><span class="lbl" id="ns-sub">streamdiffusion offline</span>
+            <button id="ns-start" onclick="startDocker()" style="margin-top:4px">START DOCKER</button></div>
+        </div>
+        <div id="mon-stats">
+          <span>FPS <b id="st-fps">--</b></span>
+          <span>PROMPT <b id="st-prompt">--</b></span>
+          <span>FB <b id="st-fb">--</b></span>
+          <span>NOISE <b id="st-ns">--</b></span>
+        </div>
+      </div>
+
+      <!-- Composition: SD faders + FX rack -->
+      <div class="panel" id="comp-panel">
+        <div class="head"><span class="lbl">COMPOSITION</span>
+          <span class="lbl" style="margin-left:auto">SD PARAMS · FX RACK</span></div>
+        <div class="body" id="comp-body">
+          <div id="sd-faders"></div>
+          <div id="fx-rack"></div>
+          <div id="comp-master">
+            <div class="box">
+              <span class="lbl">FX MIX</span>
+              <input type="range" id="fxmix" min="0" max="100" value="46" oninput="saveFxBus()">
+              <span class="lbl" id="fxmix-v" style="text-align:right">46%</span>
+            </div>
+            <div class="box">
+              <button id="ap-btn" onclick="toggleAutopilot()" style="font-size:.58rem">AUTOPILOT</button>
+              <input type="range" id="ap-speed" min="5" max="60" value="25" oninput="saveFxBus()">
+              <span class="lbl" id="ap-speed-v" style="text-align:right">25s</span>
+            </div>
+            <div class="box">
+              <span class="lbl">HUE WHEEL</span>
+              <div id="hue-dots"></div>
+              <input type="range" id="hue-speed" min="1" max="20" value="5" oninput="saveFxBus()" title="hue speed">
+              <input type="range" id="hue-bass" min="0" max="10" value="0" oninput="saveFxBus()" title="hue bass react">
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Zap sidebar -->
+  <aside id="zap-side">
+    <span class="lbl" style="text-align:center">PAY TO ZAP</span>
+    <img id="qr" src="/api/qr" alt="LNURLp QR">
+    <div id="zap-totals"><span><b id="tot-sats">0</b> sats</span><span><b id="tot-zaps">0</b> zaps</span></div>
+    <span class="lbl">INCOMING ZAPS</span>
+    <div id="zap-feed"></div>
+  </aside>
+</div>
+
+<div id="toast"></div>
+
+<script>
+'use strict';
+// ════════════════════════════════════════════════════════════════════
+// ZapViz Deck — Resolume-style performance UI.
+// Layers × columns clip grid over the existing ZapViz APIs:
+//   FX clips      → localStorage FX bus (read by /fullscreen every 1s)
+//   PROMPT clips  → POST /api/zap (LLM) or /api/prompt (raw)
+//   SCENE clips   → POST /api/replay (gallery image + prompt)
+//   ZAP clips     → incoming payments from /api/payments, re-fire via /api/zap
+// ════════════════════════════════════════════════════════════════════
+
+const $=id=>document.getElementById(id);
+const post=(url,body)=>fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},
+  body:JSON.stringify(body||{})});
+
+function toast(msg,ms){const t=$('toast');t.textContent=msg;t.classList.add('show');
+  clearTimeout(toast._t);toast._t=setTimeout(()=>t.classList.remove('show'),ms||2200)}
+
+// ─── FX bus (identical contract to control page / fullscreen: cinema-v1) ───
+const FX_VERSION='cinema-v1';
+if(localStorage.getItem('zapviz_fx_version')!==FX_VERSION){
+  ['zapviz_fx','zapviz_fxp','zapviz_fxmin','zapviz_fxmax','zapviz_fxmix','zapviz_auto',
+   'zapviz_hues','zapviz_huespeed','zapviz_huebass'].forEach(k=>localStorage.removeItem(k));
+  localStorage.setItem('zapviz_fx_version',FX_VERSION);
+}
+const fxKeys=['pulse','flash','hue','shake','bloom','wave','vignette','strobe','invert'];
+const fx={pulse:true,flash:true,hue:false,shake:false,bloom:true,wave:false,vignette:true,strobe:false,mirror:false,invert:false};
+const fxp={pulse:28,flash:14,hue:0,shake:18,bloom:46,wave:24,vignette:68,strobe:18,invert:20};
+const fxMin={pulse:4,flash:0,hue:0,shake:0,bloom:28,wave:0,vignette:42,strobe:0,invert:0};
+const fxMax={pulse:42,flash:30,hue:360,shake:34,bloom:72,wave:44,vignette:86,strobe:24,invert:28};
+let autoMode=false;
+let activeHues=new Array(16).fill(false);
+try{Object.assign(fx,JSON.parse(localStorage.getItem('zapviz_fx'))||{})}catch{}
+try{Object.assign(fxp,JSON.parse(localStorage.getItem('zapviz_fxp'))||{})}catch{}
+try{Object.assign(fxMin,JSON.parse(localStorage.getItem('zapviz_fxmin'))||{})}catch{}
+try{Object.assign(fxMax,JSON.parse(localStorage.getItem('zapviz_fxmax'))||{})}catch{}
+try{const h=JSON.parse(localStorage.getItem('zapviz_hues'));if(h&&h.length===16)activeHues=h}catch{}
+autoMode=localStorage.getItem('zapviz_auto')==='1';
+
+function saveFxBus(){
+  fxKeys.forEach(k=>{
+    const sl=$('fxr-'+k);if(sl)fxp[k]=parseInt(sl.value);
+    const mn=$('fxn-'+k);if(mn)fxMin[k]=clampInt(mn.value,0,100,fxMin[k]);
+    const mx=$('fxx-'+k);if(mx)fxMax[k]=clampInt(mx.value,0,100,fxMax[k]);
+  });
+  localStorage.setItem('zapviz_fx',JSON.stringify(fx));
+  localStorage.setItem('zapviz_fxp',JSON.stringify(fxp));
+  localStorage.setItem('zapviz_fxmin',JSON.stringify(fxMin));
+  localStorage.setItem('zapviz_fxmax',JSON.stringify(fxMax));
+  localStorage.setItem('zapviz_fxmix',$('fxmix').value);
+  localStorage.setItem('zapviz_auto',autoMode?'1':'0');
+  localStorage.setItem('zapviz_apspeed',$('ap-speed').value);
+  localStorage.setItem('zapviz_hues',JSON.stringify(activeHues));
+  localStorage.setItem('zapviz_huespeed',$('hue-speed').value);
+  localStorage.setItem('zapviz_huebass',$('hue-bass').value);
+  $('fxmix-v').textContent=$('fxmix').value+'%';
+  $('ap-speed-v').textContent=$('ap-speed').value+'s';
+}
+function clampInt(v,lo,hi,fb){const n=parseInt(v);return isNaN(n)?fb:Math.max(lo,Math.min(hi,n))}
+
+// ─── FX preset clips (Speed/Balanced/Music/Lock match the control page) ───
+const FX_PRESETS={
+  clean:{label:'Clean',feed:null,fxmix:0,auto:false,
+    toggles:{pulse:false,flash:false,hue:false,shake:false,bloom:false,wave:false,vignette:false,strobe:false,mirror:false,invert:false},
+    power:{pulse:0,flash:0,hue:0,shake:0,bloom:0,wave:0,vignette:0,strobe:0,invert:0},
+    hues:new Array(16).fill(false)},
+  speed:{label:'Speed',feed:{feedback:0.48,noise:0.006,guidance:1.00,delta:0.35},fxmix:28,auto:false,
+    toggles:{pulse:true,flash:false,hue:false,shake:false,bloom:true,wave:false,vignette:true,strobe:false,mirror:false,invert:false},
+    power:{pulse:20,flash:8,hue:0,shake:8,bloom:36,wave:10,vignette:62,strobe:8,invert:8},
+    min:{pulse:3,flash:0,shake:0,bloom:22,wave:0,vignette:44,strobe:0,invert:0},
+    max:{pulse:28,flash:16,shake:12,bloom:52,wave:18,vignette:76,strobe:8,invert:10},
+    hues:[false,false,false,true,true,true,false,false,false,false,false,false,false,false,false,false]},
+  balanced:{label:'Balanced',feed:{feedback:0.60,noise:0.015,guidance:1.20,delta:0.50},fxmix:46,auto:false,
+    toggles:{pulse:true,flash:true,hue:false,shake:false,bloom:true,wave:false,vignette:true,strobe:false,mirror:false,invert:false},
+    power:{pulse:28,flash:14,hue:0,shake:18,bloom:46,wave:24,vignette:68,strobe:18,invert:20},
+    min:{pulse:4,flash:0,shake:0,bloom:28,wave:0,vignette:42,strobe:0,invert:0},
+    max:{pulse:42,flash:30,shake:34,bloom:72,wave:44,vignette:86,strobe:24,invert:28},
+    hues:[false,false,true,true,true,false,false,false,false,false,false,false,false,false,false,false]},
+  music:{label:'Music Video',feed:{feedback:0.63,noise:0.02,guidance:1.10,delta:0.55},fxmix:64,auto:true,
+    toggles:{pulse:true,flash:true,hue:true,shake:false,bloom:true,wave:true,vignette:true,strobe:false,mirror:false,invert:false},
+    power:{pulse:42,flash:24,hue:0,shake:20,bloom:56,wave:44,vignette:62,strobe:20,invert:18},
+    min:{pulse:16,flash:4,shake:0,bloom:34,wave:18,vignette:34,strobe:0,invert:0},
+    max:{pulse:62,flash:42,shake:28,bloom:82,wave:64,vignette:82,strobe:26,invert:24},
+    hues:new Array(16).fill(true)},
+  lock:{label:'Seed Lock',feed:{feedback:0.35,noise:0.0,guidance:1.00,delta:0.40},fxmix:24,auto:false,
+    toggles:{pulse:true,flash:false,hue:false,shake:false,bloom:false,wave:false,vignette:true,strobe:false,mirror:false,invert:false},
+    power:{pulse:16,flash:6,hue:0,shake:6,bloom:24,wave:8,vignette:76,strobe:8,invert:8},
+    min:{pulse:2,flash:0,shake:0,bloom:12,wave:0,vignette:58,strobe:0,invert:0},
+    max:{pulse:24,flash:12,shake:10,bloom:36,wave:10,vignette:92,strobe:8,invert:10},
+    hues:new Array(16).fill(false)},
+  strobestorm:{label:'Strobe Storm',feed:null,fxmix:80,auto:true,
+    toggles:{pulse:true,flash:true,hue:true,shake:true,bloom:true,wave:false,vignette:false,strobe:true,mirror:false,invert:false},
+    power:{pulse:50,flash:40,hue:0,shake:26,bloom:60,wave:20,vignette:30,strobe:70,invert:10},
+    min:{pulse:20,flash:10,shake:8,bloom:40,wave:0,vignette:10,strobe:30,invert:0},
+    max:{pulse:80,flash:70,shake:40,bloom:85,wave:30,vignette:50,strobe:95,invert:20},
+    hues:new Array(16).fill(true)},
+  mirrorhall:{label:'Mirror Hall',feed:null,fxmix:60,auto:false,
+    toggles:{pulse:true,flash:false,hue:false,shake:false,bloom:true,wave:true,vignette:true,strobe:false,mirror:true,invert:false},
+    power:{pulse:24,flash:8,hue:0,shake:10,bloom:50,wave:56,vignette:60,strobe:8,invert:8},
+    hues:new Array(16).fill(false)},
+};
+
+function applyFxPreset(p){
+  Object.assign(fx,p.toggles);
+  Object.assign(fxp,p.power);
+  if(p.min)Object.assign(fxMin,p.min);
+  if(p.max)Object.assign(fxMax,p.max);
+  activeHues=p.hues.slice();
+  autoMode=!!p.auto;
+  $('fxmix').value=p.fxmix;
+  renderFxRack();renderHueDots();
+  saveFxBus();
+  if(p.feed){setFaders(p.feed);pushFeed()}
+}
+
+// ─── Layers & clips ───
+const LAYERS=[
+  {id:'fx',name:'FX',color:'var(--lyr-fx)',bypass:false},
+  {id:'prompts',name:'PROMPTS',color:'var(--lyr-prompts)',bypass:false},
+  {id:'scenes',name:'SCENES',color:'var(--lyr-scenes)',bypass:false},
+  {id:'zaps',name:'ZAPS',color:'var(--lyr-zaps)',bypass:false},
+];
+const SOURCE_LAYERS=['prompts','scenes','zaps'];  // one SD stream → one playing source
+const MAX_COLS=16;
+
+const DEFAULT_PROMPTS=[
+  {label:'neon rooftop bass drop',mode:'zap'},
+  {label:'underwater rave crystal glow',mode:'zap'},
+  {label:'jungle temple fire dance',mode:'zap'},
+  {label:'cyberpunk alley laser show',mode:'zap'},
+  {label:'desert sunrise euphoria',mode:'zap'},
+  {label:'ice palace strobe night',mode:'zap'},
+  {label:'volcano stage smoke machine',mode:'zap'},
+  {label:'cathedral techno midnight',mode:'zap'},
+];
+let promptClips;
+try{promptClips=JSON.parse(localStorage.getItem('zapviz_deck_prompts'))}catch{}
+if(!Array.isArray(promptClips)||!promptClips.length)promptClips=DEFAULT_PROMPTS.slice();
+const savePromptBank=()=>localStorage.setItem('zapviz_deck_prompts',JSON.stringify(promptClips));
+
+let sceneClips=[];   // from /api/gallery
+let zapClips=[];     // from /api/payments
+let playing={fx:null,source:null};  // playing clip ids
+let selected=null;   // selected clip object
+
+function fxClipBank(){
+  return Object.entries(FX_PRESETS).map(([key,p])=>({
+    id:'fx:'+key,layer:'fx',type:'fxpreset',label:p.label,preset:p,
+    sub:p.feed?'FX+SD':'FX'}))
+    .concat([{id:'fx:logo600',layer:'fx',type:'overlay',label:'600B Overlay',sub:'60s'}]);
+}
+function promptClipBank(){
+  return promptClips.map((p,i)=>({
+    id:'prompt:'+i,layer:'prompts',type:'prompt',label:p.label,mode:p.mode||'zap',idx:i,
+    sub:(p.mode||'zap')==='zap'?'LLM':'RAW'}))
+    .concat([{id:'prompt:add',layer:'prompts',type:'add',label:'+'}]);
+}
+function sceneClipBank(){
+  const logo={id:'scene:logo',layer:'scenes',type:'logoseed',label:'600B Logo',sub:'seed'};
+  return [logo].concat(sceneClips.map(g=>({
+    id:'scene:'+g.filename,layer:'scenes',type:'scene',label:g.raw_prompt||g.prompt||g.filename,
+    filename:g.filename,prompt:g.prompt,thumb:'/api/thumb/'+encodeURIComponent(g.filename)})));
+}
+function zapClipBank(){
+  return zapClips.map((z,i)=>({
+    id:'zap:'+(z.payment_hash||i),layer:'zaps',type:'zap',label:z.prompt||z.memo||'(no memo)',
+    prompt:z.prompt||z.memo||'',sats:z.sats}));
+}
+const banks=()=>({fx:fxClipBank(),prompts:promptClipBank(),scenes:sceneClipBank(),zaps:zapClipBank()});
+
+// ─── Grid rendering ───
+function renderGrid(){
+  const b=banks();
+  const cols=Math.min(MAX_COLS,Math.max(8,...LAYERS.map(l=>b[l.id].length)));
+  const g=$('grid');
+  g.style.setProperty('--cols',cols);
+  g.innerHTML='';
+
+  // column headers
+  const corner=document.createElement('div');
+  corner.className='col-head';corner.id='corner';
+  corner.innerHTML='<span class="lbl" title="clear selection">✕</span>';
+  corner.onclick=()=>selectClip(null);
+  g.appendChild(corner);
+  for(let c=0;c<cols;c++){
+    const h=document.createElement('div');
+    h.className='col-head';h.textContent=c+1;h.dataset.col=c;
+    h.title='Trigger column '+(c+1)+' (key '+(c+1<10?c+1:'')+')';
+    h.onclick=()=>triggerColumn(c);
+    g.appendChild(h);
+  }
+
+  for(const layer of LAYERS){
+    // layer strip
+    const strip=document.createElement('div');
+    strip.className='strip'+(layer.bypass?' layer-bypassed':'');
+    strip.innerHTML=`<div class="name" style="color:${layer.color}">${layer.name}</div>`;
+    const row=document.createElement('div');row.className='row';
+    const byp=document.createElement('button');
+    byp.className='byp'+(layer.bypass?' on':'');byp.textContent='B';
+    byp.title='Bypass layer';
+    byp.onclick=()=>{layer.bypass=!layer.bypass;renderGrid()};
+    row.appendChild(byp);
+    if(layer.id==='fx'){
+      const mix=document.createElement('input');
+      mix.type='range';mix.min=0;mix.max=100;mix.value=$('fxmix').value;
+      mix.title='FX MIX';
+      mix.oninput=()=>{$('fxmix').value=mix.value;saveFxBus()};
+      row.appendChild(mix);
+    }else{
+      const meter=document.createElement('div');meter.className='meter';meter.style.flex='1';
+      meter.innerHTML='<i style="width:'+(playing.source&&playing.source.startsWith(layer.id)?'100':'0')+'%"></i>';
+      row.appendChild(meter);
+    }
+    strip.appendChild(row);
+    g.appendChild(strip);
+
+    // clip cells
+    const clips=b[layer.id];
+    for(let c=0;c<cols;c++){
+      const clip=clips[c];
+      const cell=document.createElement('div');
+      if(!clip){cell.className='clip ghost'+(layer.bypass?' layer-bypassed':'');g.appendChild(cell);continue}
+      cell.className='clip'+(clip.type==='add'?' add':'');
+      if(layer.bypass)cell.classList.add('layer-bypassed');
+      cell.dataset.id=clip.id;cell.dataset.col=c;
+      const isPlaying=(layer.id==='fx'&&playing.fx===clip.id)||
+        (SOURCE_LAYERS.includes(layer.id)&&playing.source===clip.id);
+      if(isPlaying)cell.classList.add('playing');
+      if(selected&&selected.id===clip.id)cell.classList.add('sel');
+      if(clip.type==='add'){cell.textContent='+'}
+      else{
+        if(clip.thumb){const t=document.createElement('div');t.className='thumb';
+          t.style.backgroundImage=`url("${clip.thumb}")`;cell.appendChild(t)}
+        const pin=document.createElement('div');pin.className='pin';
+        pin.style.background=layer.color;cell.appendChild(pin);
+        if(clip.sats!=null){const bd=document.createElement('div');bd.className='badge';
+          bd.textContent=clip.sats+'⚡';cell.appendChild(bd)}
+        else if(clip.sub){const bd=document.createElement('div');bd.className='badge';
+          bd.textContent=clip.sub;cell.appendChild(bd)}
+        const nm=document.createElement('div');nm.className='cname';nm.textContent=clip.label;
+        cell.appendChild(nm);
+      }
+      cell.onclick=e=>{
+        if(clip.type==='add'){addPromptClip();return}
+        selectClip(clip);
+        if(!e.shiftKey&&!layer.bypass)triggerClip(clip,cell);
+      };
+      cell.title=clip.label+(clip.type!=='add'?'  ·  shift+click = select only':'');
+      g.appendChild(cell);
+    }
+  }
+}
+
+// ─── Clip triggering ───
+async function triggerClip(clip,cell){
+  if(cell){cell.classList.remove('firing');void cell.offsetWidth;cell.classList.add('firing')}
+  try{
+    switch(clip.type){
+      case 'fxpreset':
+        applyFxPreset(clip.preset);
+        playing.fx=clip.id;
+        toast('FX → '+clip.label);
+        break;
+      case 'overlay':
+        localStorage.setItem('zapviz_logo','overlay');
+        playing.fx=clip.id;
+        toast('600B overlay → fullscreen (60s)');
+        break;
+      case 'prompt':{
+        const mode=promptClips[clip.idx]?.mode||'zap';
+        playing.source=clip.id;renderGrid();
+        if(mode==='raw'){
+          const r=await post('/api/prompt',{prompt:clip.label});
+          if(!r.ok)throw new Error('stream offline');
+          toast('RAW → '+clip.label);
+        }else{
+          toast('LLM transforming…');
+          const r=await post('/api/zap',{prompt:clip.label});
+          const d=await r.json().catch(()=>({}));
+          toast(d.prompt?('▶ '+d.prompt):(d.reason||'zap sent'));
+        }
+        break}
+      case 'scene':{
+        playing.source=clip.id;renderGrid();
+        const r=await post('/api/replay',{filename:clip.filename});
+        if(!r.ok)throw new Error('replay failed');
+        toast('SCENE → '+clip.label);
+        break}
+      case 'logoseed':{
+        playing.source=clip.id;renderGrid();
+        const r=await post('/api/logo');
+        if(!r.ok)throw new Error('stream offline');
+        toast('600B logo seed → stream');
+        break}
+      case 'zap':{
+        playing.source=clip.id;renderGrid();
+        toast('re-firing zap…');
+        const r=await post('/api/zap',{prompt:clip.prompt});
+        const d=await r.json().catch(()=>({}));
+        toast(d.prompt?('▶ '+d.prompt):(d.reason||'zap sent'));
+        break}
+    }
+  }catch(err){toast('⚠ '+(err.message||'trigger failed'))}
+  renderGrid();
+}
+
+function triggerColumn(col){
+  const heads=document.querySelectorAll('.col-head[data-col]');
+  const h=heads[col];if(h){h.classList.add('fired');setTimeout(()=>h.classList.remove('fired'),300)}
+  const b=banks();
+  for(const layer of LAYERS){
+    if(layer.bypass)continue;
+    const clip=b[layer.id][col];
+    if(clip&&clip.type!=='add')triggerClip(clip,
+      document.querySelector(`.clip[data-id="${CSS.escape(clip.id)}"]`));
+  }
+}
+
+// ─── Selection & clip panel ───
+function selectClip(clip){
+  selected=clip;
+  const name=$('cp-name'),info=$('cp-info'),text=$('cp-text'),
+    prow=$('cp-prompt-row'),thumb=$('cp-thumb');
+  document.querySelectorAll('.clip.sel').forEach(c=>c.classList.remove('sel'));
+  if(!clip){name.textContent='none selected';info.textContent='click a clip to select';
+    text.style.display='none';prow.style.display='none';thumb.style.display='none';return}
+  const cell=document.querySelector(`.clip[data-id="${CSS.escape(clip.id)}"]`);
+  if(cell)cell.classList.add('sel');
+  name.textContent=clip.label;
+  thumb.style.display=clip.thumb?'block':'none';
+  if(clip.thumb)thumb.style.backgroundImage=`url("${clip.thumb}")`;
+  const kind={fxpreset:'FX preset',overlay:'DOM overlay',prompt:'prompt clip',
+    scene:'gallery scene',logoseed:'logo seed',zap:'paid zap'}[clip.type]||clip.type;
+  info.textContent=kind+(clip.sats!=null?(' · '+clip.sats+' sats'):'')+
+    (clip.prompt&&clip.type==='scene'?(' · '+clip.prompt):'');
+  if(clip.type==='prompt'){
+    text.style.display='block';text.value=promptClips[clip.idx]?.label||clip.label;
+    prow.style.display='flex';
+    $('cp-mode').textContent=(promptClips[clip.idx]?.mode||'zap')==='raw'?'RAW':'LLM';
+  }else{text.style.display='none';prow.style.display='none'}
+}
+function triggerSelected(){
+  if(!selected){toast('no clip selected');return}
+  const layer=LAYERS.find(l=>l.id===selected.layer);
+  if(layer&&layer.bypass){toast('layer bypassed');return}
+  triggerClip(selected,document.querySelector(`.clip[data-id="${CSS.escape(selected.id)}"]`));
+}
+function toggleClipMode(){
+  if(!selected||selected.type!=='prompt')return;
+  const p=promptClips[selected.idx];if(!p)return;
+  p.mode=(p.mode||'zap')==='zap'?'raw':'zap';
+  savePromptBank();$('cp-mode').textContent=p.mode==='raw'?'RAW':'LLM';renderGrid();
+}
+function savePromptClip(){
+  if(!selected||selected.type!=='prompt')return;
+  const v=$('cp-text').value.trim();if(!v)return;
+  promptClips[selected.idx].label=v;savePromptBank();renderGrid();
+  selected.label=v;$('cp-name').textContent=v;toast('clip saved');
+}
+function deletePromptClip(){
+  if(!selected||selected.type!=='prompt')return;
+  promptClips.splice(selected.idx,1);savePromptBank();selectClip(null);renderGrid();
+}
+function addPromptClip(){
+  promptClips.push({label:'new prompt',mode:'zap'});
+  savePromptBank();renderGrid();
+  selectClip(promptClipBank()[promptClips.length-1]);
+  $('cp-text').focus();$('cp-text').select();
+}
+
+// ─── SD parameter faders (feedback / noise / guidance / delta) ───
+const SD_PARAMS=[
+  {key:'feedback',label:'FEED',min:0,max:1,step:.01,val:.60,fmt:v=>v.toFixed(2)},
+  {key:'noise',label:'NOISE',min:0,max:.1,step:.001,val:.015,fmt:v=>v.toFixed(3)},
+  {key:'guidance',label:'GUID',min:0,max:2,step:.01,val:1.2,fmt:v=>v.toFixed(2)},
+  {key:'delta',label:'DELTA',min:0,max:1,step:.01,val:.50,fmt:v=>v.toFixed(2)},
+];
+function renderFaders(){
+  const wrap=$('sd-faders');wrap.innerHTML='';
+  for(const p of SD_PARAMS){
+    const f=document.createElement('div');f.className='fader';
+    f.innerHTML=`<span class="lbl">${p.label}</span>
+      <div class="track" id="tr-${p.key}"><div class="fill"></div><div class="handle"></div></div>
+      <span class="val" id="fv-${p.key}"></span>`;
+    wrap.appendChild(f);
+    const track=f.querySelector('.track');
+    const drag=e=>{
+      const r=track.getBoundingClientRect();
+      const y=Math.max(0,Math.min(1,1-(e.clientY-r.top)/r.height));
+      p.val=p.min+(p.max-p.min)*y;
+      updateFader(p);schedulePushFeed();
+    };
+    track.onpointerdown=e=>{track.setPointerCapture(e.pointerId);drag(e);
+      track.onpointermove=drag};
+    track.onpointerup=()=>{track.onpointermove=null};
+    updateFader(p);
+  }
+}
+function updateFader(p){
+  const track=$('tr-'+p.key);if(!track)return;
+  const pct=(p.val-p.min)/(p.max-p.min)*100;
+  track.querySelector('.fill').style.height=pct+'%';
+  track.querySelector('.handle').style.bottom=`calc(${pct}% - 4px)`;
+  $('fv-'+p.key).textContent=p.fmt(p.val);
+}
+function setFaders(feed){
+  for(const p of SD_PARAMS)if(feed[p.key]!=null){p.val=feed[p.key];updateFader(p)}
+}
+let _feedT=null;
+function schedulePushFeed(){clearTimeout(_feedT);_feedT=setTimeout(pushFeed,400)}
+async function pushFeed(){
+  const body={};for(const p of SD_PARAMS)body[p.key]=+p.val.toFixed(3);
+  try{const r=await post('/api/feed',body);if(!r.ok)throw 0}
+  catch{toast('⚠ stream offline — SD params not applied')}
+}
+
+// ─── FX rack ───
+const FX_ROWS=[...fxKeys.filter(k=>k!=='hue'),'mirror'];
+function renderFxRack(){
+  const rack=$('fx-rack');rack.innerHTML='';
+  for(const k of FX_ROWS){
+    const row=document.createElement('div');row.className='fxrow';
+    const tog=document.createElement('button');
+    tog.className='tog'+(fx[k]?' on':'');tog.textContent=k.slice(0,5).toUpperCase();
+    tog.onclick=()=>{fx[k]=!fx[k];tog.classList.toggle('on');saveFxBus()};
+    row.appendChild(tog);
+    if(k!=='mirror'){
+      const sl=document.createElement('input');
+      sl.type='range';sl.min=0;sl.max=100;sl.value=fxp[k];sl.id='fxr-'+k;
+      sl.oninput=saveFxBus;row.appendChild(sl);
+      const mn=document.createElement('input');mn.className='mm';mn.id='fxn-'+k;
+      mn.value=fxMin[k];mn.title='auto min';mn.onchange=saveFxBus;row.appendChild(mn);
+      const mx=document.createElement('input');mx.className='mm';mx.id='fxx-'+k;
+      mx.value=fxMax[k];mx.title='auto max';mx.onchange=saveFxBus;row.appendChild(mx);
+    }else{
+      const note=document.createElement('span');note.className='lbl';
+      note.style.flex='1';note.textContent='toggle only';row.appendChild(note);
+    }
+    rack.appendChild(row);
+  }
+}
+function renderHueDots(){
+  const wrap=$('hue-dots');wrap.innerHTML='';
+  for(let i=0;i<16;i++){
+    const h=Math.round(i*360/16);
+    const d=document.createElement('div');
+    d.className='hdot'+(activeHues[i]?' on':'');
+    d.style.background=`hsl(${h},80%,50%)`;d.style.color=`hsl(${h},80%,50%)`;
+    d.onclick=()=>{activeHues[i]=!activeHues[i];d.classList.toggle('on');
+      fx.hue=activeHues.some(v=>v);renderFxRack();saveFxBus()};
+    wrap.appendChild(d);
+  }
+}
+function toggleAutopilot(){autoMode=!autoMode;$('ap-btn').classList.toggle('on',autoMode);saveFxBus()}
+
+// ─── Drift ───
+let driftOn=false;
+async function toggleDrift(){
+  driftOn=!driftOn;
+  $('drift-btn').classList.toggle('on',driftOn);
+  try{await post('/api/drift',{enabled:driftOn,interval:parseInt($('drift-int').value)});
+    toast('prompt drift '+(driftOn?'ON':'OFF'))}
+  catch{toast('⚠ drift toggle failed')}
+}
+async function driftInterval(){
+  $('drift-int-v').textContent=$('drift-int').value+'s';
+  if(driftOn)await post('/api/drift',{enabled:true,interval:parseInt($('drift-int').value)}).catch(()=>{});
+}
+
+// ─── Tap tempo ───
+let taps=[];
+function tapTempo(){
+  const now=performance.now();
+  if(taps.length&&now-taps[taps.length-1]>2500)taps=[];
+  taps.push(now);if(taps.length>8)taps.shift();
+  if(taps.length>1){
+    const iv=(taps[taps.length-1]-taps[0])/(taps.length-1);
+    $('bpm-val').textContent=Math.round(60000/iv);
+  }
+  const b=$('tap-btn');b.classList.add('on');setTimeout(()=>b.classList.remove('on'),90);
+}
+
+// ─── Monitor ─── (PREVIEW = /frame poll · LIVE = MJPEG /stream)
+let monLive=false,monTimer=null,streamReady=false;
+function toggleMonMode(){
+  monLive=!monLive;$('mon-mode').textContent=monLive?'LIVE':'PREVIEW';
+  applyMonitor();
+}
+function applyMonitor(){
+  const img=$('mon-img');
+  clearInterval(monTimer);monTimer=null;
+  if(!streamReady){img.style.display='none';$('nosignal').style.display='flex';img.src='';return}
+  $('nosignal').style.display='none';img.style.display='block';
+  if(monLive){img.src='/stream'}
+  else{
+    const tick=()=>{img.src='/frame?t='+Date.now()};
+    tick();monTimer=setInterval(tick,800);
+  }
+}
+async function startDocker(){
+  // When the boot has stalled the container is up but hung — restart, don't start.
+  const stalled=dockerUp&&bootSince&&(Date.now()-bootSince)>9*60000;
+  const url=stalled?'/api/docker/restart':'/api/docker/start';
+  toast(stalled?'restarting hung container…':'starting docker container…');
+  try{const r=await post(url);const d=await r.json().catch(()=>({}));
+    bootSince=Date.now();
+    toast(d.status?('docker: '+d.status):'docker '+(stalled?'restart':'start')+' requested')}
+  catch{toast('⚠ docker '+(stalled?'restart':'start')+' failed')}
+}
+
+// ─── Polling: status / payments / gallery ───
+async function pollStatus(){
+  try{
+    const d=await (await fetch('/api/stream_status')).json();
+    const wasReady=streamReady;
+    streamReady=!!d.ready;
+    $('led-stream').className='led '+(streamReady?'ok':'err');
+    $('stream-lbl').textContent=streamReady?('STREAM'):'OFFLINE';
+    $('st-fps').textContent=d.fps!=null?(+d.fps).toFixed(1):'--';
+    $('st-prompt').textContent=(d.prompt||'--').slice(0,42);
+    $('st-fb').textContent=d.feedback!=null?(+d.feedback).toFixed(2):'--';
+    $('st-ns').textContent=d.noise!=null?(+d.noise).toFixed(3):'--';
+    if(streamReady!==wasReady)applyMonitor();
+    updateNoSignal();
+  }catch{streamReady=false;$('led-stream').className='led err'}
+}
+let dockerUp=false,bootSince=null;
+async function pollDocker(){
+  try{
+    const d=await (await fetch('/api/docker/status')).json();
+    dockerUp=d.status==='running';
+    $('led-docker').className='led '+(dockerUp?'ok':'err');
+    $('docker-lbl').textContent='DOCKER '+(d.status||'?').toUpperCase();
+    updateNoSignal();
+  }catch{}
+}
+// Container boots for ~5 min with no output — a Restart click during that window
+// SIGKILLs the load and starts over, so tell the operator to leave it alone.
+function updateNoSignal(){
+  if(streamReady){bootSince=null;return}
+  if(dockerUp){
+    if(!bootSince)bootSince=Date.now();
+    const ms=Date.now()-bootSince;
+    const mm=Math.floor(ms/60000)+'m '+String(Math.floor((ms%60000)/1000)).padStart(2,'0')+'s';
+    // A WSL VM bounce leaves a dead 9p mount: container runs, boot hangs at 0% forever.
+    if(ms>9*60000){
+      $('ns-title').textContent='BOOT STALLED';
+      $('ns-title').style.color='var(--err)';
+      $('ns-sub').textContent=mm+' — mount likely dead, restart the container';
+      $('ns-start').textContent='RESTART DOCKER';
+      $('ns-start').style.display='';
+    }else{
+      $('ns-title').textContent='PIPELINE BOOTING';
+      $('ns-title').style.color='';
+      $('ns-sub').textContent=mm+' — ready in ~5 min, do not restart';
+      $('ns-start').style.display='none';
+    }
+  }else{
+    bootSince=null;
+    $('ns-title').textContent='NO SIGNAL';
+    $('ns-title').style.color='';
+    $('ns-sub').textContent='streamdiffusion offline';
+    $('ns-start').textContent='START DOCKER';
+    $('ns-start').style.display='';
+  }
+}
+setInterval(()=>{if(!streamReady&&dockerUp)updateNoSignal()},1000);
+async function pollModel(){
+  try{
+    const d=await (await fetch('/api/current_model')).json();
+    $('model-lbl').textContent=d.label||d.model||'--';
+  }catch{}
+}
+let lastZapCount=0;
+async function pollPayments(){
+  try{
+    const d=await (await fetch('/api/payments')).json();
+    $('tot-sats').textContent=d.total_sats??0;
+    $('tot-zaps').textContent=d.total_zaps??0;
+    const list=d.payments||[];
+    zapClips=list.slice(0,MAX_COLS);
+    const feed=$('zap-feed');feed.innerHTML='';
+    for(const z of list.slice(0,30)){
+      const it=document.createElement('div');it.className='zf-item';
+      it.innerHTML=`<span class="sats">${z.sats}⚡</span> <span class="memo">${
+        (z.prompt||z.memo||'(no memo)').replace(/</g,'&lt;')}</span>`;
+      it.title='click to re-fire';
+      it.onclick=()=>triggerClip({type:'zap',id:'zap:refire',layer:'zaps',
+        label:z.prompt||z.memo||'',prompt:z.prompt||z.memo||''},null);
+      feed.appendChild(it);
+    }
+    if(list.length>lastZapCount&&lastZapCount>0)toast('⚡ new zap: '+(list[0].prompt||list[0].memo||''));
+    if(list.length!==lastZapCount){lastZapCount=list.length;renderGrid()}
+  }catch{}
+}
+async function pollGallery(){
+  try{
+    const d=await (await fetch('/api/gallery')).json();
+    const g=(d.gallery||[]).slice(-Math.min(MAX_COLS-1,15)).reverse();
+    const sig=g.map(x=>x.filename).join();
+    if(sig!==pollGallery._sig){pollGallery._sig=sig;sceneClips=g;renderGrid()}
+  }catch{}
+}
+
+// ─── Keyboard: 1-9 trigger columns, ESC deselect ───
+document.addEventListener('keydown',e=>{
+  if(e.target.tagName==='TEXTAREA'||e.target.tagName==='INPUT')return;
+  if(e.key>='1'&&e.key<='9')triggerColumn(parseInt(e.key)-1);
+  if(e.key==='Escape')selectClip(null);
+});
+
+// ─── Init ───
+renderFaders();renderFxRack();renderHueDots();
+{
+  const m=localStorage.getItem('zapviz_fxmix');if(m)$('fxmix').value=m;
+  const s=localStorage.getItem('zapviz_apspeed');if(s)$('ap-speed').value=s;
+  const hs=localStorage.getItem('zapviz_huespeed');if(hs)$('hue-speed').value=hs;
+  const hb=localStorage.getItem('zapviz_huebass');if(hb)$('hue-bass').value=hb;
+  $('fxmix-v').textContent=$('fxmix').value+'%';
+  $('ap-speed-v').textContent=$('ap-speed').value+'s';
+  $('ap-btn').classList.toggle('on',autoMode);
+}
+renderGrid();
+pollStatus();pollDocker();pollModel();pollPayments();pollGallery();
+setInterval(pollStatus,2000);
+setInterval(pollDocker,15000);
+setInterval(pollModel,60000);
+setInterval(pollPayments,3000);
+setInterval(pollGallery,15000);
+</script>
+</body>
+</html>

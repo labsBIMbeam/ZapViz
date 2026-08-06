@@ -10,6 +10,8 @@ dependencies = [
     "python-dotenv>=1.0",
     "python-multipart>=0.0.9",
     "pillow>=11.0",
+    "qrcode[pil]>=7.4",
+    "huggingface_hub>=0.23",
 ]
 
 [project.optional-dependencies]

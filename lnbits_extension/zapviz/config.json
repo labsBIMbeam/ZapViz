@@ -1,0 +1,20 @@
+{
+  "id": "zapviz",
+  "version": "0.1.0",
+  "name": "ZapViz",
+  "repo": "https://github.com/BIMbeamFLX/ZapViz",
+  "short_description": "Forward paid Lightning prompts to ZapViz visuals",
+  "description": "LNbits extension for sending paid prompt events to a ZapViz Visual Server.",
+  "tile": "/zapviz/static/image/zapviz.svg",
+  "min_lnbits_version": "1.0.0",
+  "contributors": [
+    {
+      "name": "ZapViz contributors",
+      "uri": "https://github.com/BIMbeamFLX/ZapViz",
+      "role": "Developer"
+    }
+  ],
+  "license": "MIT",
+  "tags": ["LNURL", "Art", "Events"],
+  "hidden": false
+}

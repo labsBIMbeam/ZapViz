@@ -1,0 +1,24 @@
+{
+  "image": "ghcr.io/YOUR_ORG/zapviz-streamdiffusionv2:latest",
+  "label": "zapviz-streamdiffusionv2",
+  "disk": 100,
+  "runtype": "jupyter_direct",
+  "use_jupyter_lab": true,
+  "jupyter_dir": "/workspace",
+  "env": {
+    "-p 7860:7860": "1",
+    "MODEL_PROFILE": "core",
+    "MODEL_TYPE": "T2V-1.3B",
+    "STEP": "1",
+    "USE_TAEHV": "1",
+    "GPU_IDS": "0",
+    "NUM_GPUS": "1",
+    "STARTUP_TIMEOUT_SECONDS": "900",
+    "TORCHINDUCTOR_COMPILE_THREADS": "2",
+    "OMP_NUM_THREADS": "4",
+    "MKL_NUM_THREADS": "4",
+    "CUDA_MODULE_LOADING": "LAZY",
+    "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True"
+  },
+  "onstart": "bash -lc 'vastai-streamdiffusionv2-onstart'"
+}

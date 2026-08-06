@@ -46,7 +46,7 @@ Start the StreamDiffusion Docker container (requires NVIDIA GPU + WSL2 on Window
 
 ```bash
 docker run -d --name streamdiff --gpus all -p 7860:7860 \
-  -e HF_HOME=/cache -e ACCEL=tensorrt -e MODEL=KBlueLeaf/kohaku-v2.1 \
+  -e HF_HOME=/cache -e HF_HUB_OFFLINE=1 -e ACCEL=tensorrt -e MODEL=KBlueLeaf/kohaku-v2.1 \
   -e VAE=madebyollin/taesd -e STEPS=22,32,45 \
   -v ./hf-cache:/cache \
   -v ./stream_server.py:/streamdiffusion/stream_server.py \
@@ -147,6 +147,18 @@ Key endpoints on the controller (`localhost:5001`):
 - **LNbits** instance with LNURLp extension
 - **Ollama** (optional, for prompt enhancement)
 - **fal.ai** or **Together.ai** account (optional, for FLUX seed images)
+
+## 600B Context
+
+ZapViz was born for the 600 parties -- one window of the 600 Billion ecosystem:
+
+- **Same LNbits** -- party tickets (LNbits Events extension) and zap prompts run on the same
+  instance, `lnbits.600.wtf`.
+- **Physical twin** -- the zap→art loop on the party screen mirrors the zap→growth loop of
+  [PalaceOfCulture](https://github.com/600-000-000-000/PalaceOfCulture), where locked sats grow
+  into world objects.
+- **Reference contract** -- the `POST /api/paid` webhook (payment + memo) doubles as the
+  reference for the in-game sats shop.
 
 ## License
 

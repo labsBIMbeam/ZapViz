@@ -5,6 +5,7 @@ import base64
 import io
 import math
 import os
+import queue
 import sys
 import threading
 import time
@@ -24,10 +25,10 @@ from utils.wrapper import StreamDiffusionWrapper
 
 @asynccontextmanager
 async def lifespan(app):
-    """Initialize pipeline and start generation thread."""
+    """Initialize pipeline and start the prep/GPU/encode pipeline threads."""
     init_wrapper()
-    thread = threading.Thread(target=generation_loop, daemon=True)
-    thread.start()
+    for target in (gpu_loop, encode_loop):
+        threading.Thread(target=target, daemon=True).start()
     print(f"[stream] MJPEG stream at http://0.0.0.0:7860/stream")
     yield
 
@@ -38,9 +39,18 @@ app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], all
 # ─── State ───
 
 current_prompt = os.environ.get("PROMPT", "bitcoin orange cyberpunk cathedral, digital art")
-negative_prompt = os.environ.get("NEG_PROMPT", "blurry, low quality, deformed, artifacts, noise")
+negative_prompt = os.environ.get(
+    "NEG_PROMPT",
+    "text, letters, words, typography, logo, watermark, signature, blurry, low quality, "
+    "deformed, artifacts, noise",
+)
 base_image: Image.Image | None = None
 current_frame: Image.Image | None = None
+# GPU-resident copies of the feedback loop. Blending and noise used to run on the
+# CPU with PIL/NumPy, which forced a download-convert-upload round trip per frame
+# and pinned the GIL; keeping them as tensors leaves the pixels on the card.
+base_tensor: "torch.Tensor | None" = None
+current_tensor: "torch.Tensor | None" = None
 latest_jpeg: bytes = b""
 latest_frame_id = 0
 frame_lock = threading.Lock()
@@ -51,11 +61,39 @@ noise_strength = float(os.environ.get("NOISE", "0.0"))
 guidance_scale = float(os.environ.get("GUIDANCE", "1.0"))
 delta = float(os.environ.get("DELTA", "0.5"))
 prompt_dirty = False
+# Frame pacing. 0 = run flat out. A cap the GPU can always meet trades peak fps for
+# an even cadence and idle time between frames, which keeps the laptop cooler and
+# stops the throttle spiral. It can never raise fps above what the hardware delivers.
+target_fps = float(os.environ.get("TARGET_FPS", "0"))
 
 
 def create_base_image() -> Image.Image:
     """Pure black fallback."""
     return Image.new("RGB", (512, 512), (0, 0, 0))
+
+
+# ─── GPU tensor helpers ───
+#
+# Everything in the loop is a [1,3,512,512] tensor in [0,1] on the GPU.
+# StreamDiffusion's own pipeline returns [-1,1] and its image_processor expects
+# [0,1] for tensors, so [0,1] is the one representation that needs no conversion
+# at either boundary.
+
+
+def pil_to_tensor(img: Image.Image) -> "torch.Tensor":
+    """PIL RGB → [1,3,H,W] float tensor in [0,1] on the GPU.
+
+    Must be contiguous: permute leaves a strided view, and TensorRT binds raw
+    device pointers, so a non-contiguous input aborts the process natively.
+    """
+    arr = np.array(img.convert("RGB").resize((512, 512)), dtype=np.uint8)
+    t = torch.from_numpy(arr).to(device="cuda")
+    return t.permute(2, 0, 1).unsqueeze(0).to(torch.float16).div_(255.0).contiguous()
+
+
+def tensor_to_array(t: "torch.Tensor") -> np.ndarray:
+    """[1,3,H,W] in [0,1] → HWC uint8 on the CPU, moving a third of the bytes float32 would."""
+    return t[0].clamp(0, 1).mul(255).round().to(torch.uint8).permute(1, 2, 0).contiguous().cpu().numpy()
 
 
 def init_wrapper():
@@ -80,6 +118,8 @@ def init_wrapper():
         vae_kwargs["use_tiny_vae"] = False
 
     lora = os.environ.get("LORA", "latent-consistency/lcm-lora-sdv1-5")
+    if lora.lower() == "none":
+        lora = ""
     lora_kwargs = {"lcm_lora_id": lora} if lora else {}
     print(f"[stream] LoRA: {lora or 'none'}")
 
@@ -90,7 +130,7 @@ def init_wrapper():
         dtype=torch.float16,
         acceleration=accel,
         t_index_list=steps,
-        warmup=10,
+        warmup=int(os.environ.get("WARMUP", "10")),
         use_safety_checker=False,
         cfg_type=cfg,
         **lora_kwargs,
@@ -99,6 +139,9 @@ def init_wrapper():
 
     base_image = create_base_image()
     current_frame = base_image.copy()
+    global base_tensor, current_tensor
+    base_tensor = pil_to_tensor(base_image)
+    current_tensor = base_tensor.clone()
 
     wrapper.prepare(
         prompt=current_prompt,
@@ -110,9 +153,49 @@ def init_wrapper():
     print("[stream] Pipeline ready")
 
 
-def generation_loop():
-    """Generate frames continuously."""
-    global latest_jpeg, latest_frame_id, current_frame, fps_value, prompt_dirty
+# ─── Generation pipeline ───
+#
+# Two threads:
+#   gpu_loop    — blend, noise and inference; sole owner of every GPU tensor
+#   encode_loop — JPEG encoding from CPU pixels, off the critical path
+# Blending used to run in its own thread to overlap with inference, which was
+# worth it while it was heavy NumPy work. On the GPU it costs microseconds, and
+# sharing tensors across threads let the allocator recycle memory a kernel was
+# still reading — a native abort with no traceback. One owner, no race.
+
+encode_q: queue.Queue = queue.Queue(maxsize=2)  # drop-oldest if the encoder falls behind
+
+
+def apply_noise_gpu(t: "torch.Tensor", strength: float) -> "torch.Tensor":
+    """Pixel shift + brightness pulse + additive noise, entirely on the GPU."""
+    pulse = 1.0 + strength * 2.0 * math.sin(time.time() * 1.5)
+    out = t * pulse
+
+    max_shift = max(1, int(strength * 80))
+    dx = int(np.random.randint(-max_shift, max_shift + 1))
+    dy = int(np.random.randint(-max_shift, max_shift + 1))
+    if dx or dy:
+        out = torch.roll(out, shifts=(dy, dx), dims=(2, 3))
+
+    if strength > 0:
+        out = out + (torch.rand_like(out) * 2.0 - 1.0) * strength
+    return out.clamp_(0, 1).contiguous()
+
+
+def build_input(frame: "torch.Tensor") -> "torch.Tensor":
+    """Blend the last output toward the base image and agitate it. GPU only."""
+    if feedback_strength < 1.0 and base_tensor is not None:
+        input_t = torch.lerp(base_tensor, frame, feedback_strength)
+    else:
+        input_t = frame
+    if noise_strength > 0:
+        input_t = apply_noise_gpu(input_t, noise_strength)
+    return input_t.contiguous()
+
+
+def gpu_loop():
+    """Run StreamDiffusion on prepped frames; owns the wrapper and prompt changes."""
+    global current_tensor, fps_value, prompt_dirty
 
     frame_count = 0
     last_fps_time = time.time()
@@ -134,52 +217,38 @@ def generation_loop():
                 )
                 prompt_dirty = False
                 # Warmup frames to flush stale latents
-                warmup_img = current_frame if current_frame is not None else base_image
-                if warmup_img is not None:
+                warmup = current_tensor if current_tensor is not None else base_tensor
+                if warmup is not None:
                     for _ in range(3):
                         try:
-                            wrapper(image=warmup_img)
+                            wrapper.stream(warmup)
                         except Exception:
                             break
                 print(f"[stream] Prompt updated: {current_prompt}")
 
-            # Blend previous output with base image
-            if feedback_strength < 1.0 and base_image is not None:
-                input_img = Image.blend(base_image, current_frame, feedback_strength)
-            else:
-                input_img = current_frame
+            frame = current_tensor
+            if frame is None:
+                time.sleep(0.05)
+                continue
+            started = time.time()
+            input_t = build_input(frame)
+            # Call the pipeline directly: wrapper.__call__ would postprocess to PIL
+            # and then re-preprocess our own tensor on the way back in.
+            # .contiguous() is not optional — TensorRT reads raw device pointers.
+            out = wrapper.stream(input_t)
+            output = out.div(2).add(0.5).clamp_(0, 1).contiguous()  # pipeline gives [-1,1]
+            current_tensor = output
 
-            # Per-frame noise perturbation
-            if noise_strength > 0:
-                max_shift = max(1, int(noise_strength * 80))
-                dx = np.random.randint(-max_shift, max_shift + 1)
-                dy = np.random.randint(-max_shift, max_shift + 1)
-                arr = np.array(input_img)
-                arr = np.roll(arr, dx, axis=1)
-                arr = np.roll(arr, dy, axis=0)
-
-                t = time.time()
-                pulse = 1.0 + noise_strength * 2.0 * math.sin(t * 1.5)
-                arr = np.clip(arr.astype(np.float32) * pulse, 0, 255)
-
-                noise = np.random.randint(
-                    -int(noise_strength * 255),
-                    int(noise_strength * 255) + 1,
-                    (512, 512, 3), dtype=np.int16,
-                )
-                arr = np.clip(arr.astype(np.int16) + noise, 0, 255)
-                input_img = Image.fromarray(arr.astype(np.uint8))
-
-            # Generate
-            output = wrapper(image=input_img)
-            current_frame = output
-
-            # Encode JPEG
-            buf = io.BytesIO()
-            output.save(buf, format="JPEG", quality=75)
-            with frame_lock:
-                latest_jpeg = buf.getvalue()
-                latest_frame_id += 1
+            # Hand the encoder plain CPU pixels: a GPU tensor read from another
+            # thread can be freed and its memory reused mid-copy, which aborts the
+            # process natively with no Python traceback.
+            rgb = tensor_to_array(output)
+            if encode_q.full():
+                try:
+                    encode_q.get_nowait()
+                except queue.Empty:
+                    pass
+            encode_q.put(rgb)
 
             frame_count += 1
             now = time.time()
@@ -188,8 +257,34 @@ def generation_loop():
                 frame_count = 0
                 last_fps_time = now
 
+            # Pace to the target: sleep only the leftover budget, so a GPU that is
+            # already slower than the target is never delayed further.
+            if target_fps > 0:
+                leftover = (1.0 / target_fps) - (time.time() - started)
+                if leftover > 0:
+                    time.sleep(leftover)
+
         except Exception as e:
-            print(f"[stream] Error: {e}")
+            print(f"[stream] gpu error: {e}")
+            time.sleep(0.1)
+
+
+def encode_loop():
+    """Download finished frames and JPEG-encode them for /frame and /stream."""
+    global latest_jpeg, latest_frame_id, current_frame
+
+    while True:
+        try:
+            rgb = encode_q.get()
+            img = Image.fromarray(rgb)
+            current_frame = img  # kept for /api/status consumers
+            buf = io.BytesIO()
+            img.save(buf, format="JPEG", quality=75)
+            with frame_lock:
+                latest_jpeg = buf.getvalue()
+                latest_frame_id += 1
+        except Exception as e:
+            print(f"[stream] encode error: {e}")
             time.sleep(0.1)
 
 
@@ -237,12 +332,14 @@ async def update_prompt(data: dict):
 
 @app.post("/api/image")
 async def update_base_image(data: dict):
-    global base_image, current_frame
+    global base_image, current_frame, base_tensor, current_tensor
     b64 = data.get("image_base64", "")
     if b64:
         img_bytes = base64.b64decode(b64)
         base_image = Image.open(io.BytesIO(img_bytes)).convert("RGB").resize((512, 512))
         current_frame = base_image.copy()
+        base_tensor = pil_to_tensor(base_image)
+        current_tensor = base_tensor.clone()
         return {"status": "ok"}
     return {"status": "error", "reason": "no image_base64"}
 
@@ -285,11 +382,20 @@ async def update_negative(data: dict):
     return {"status": "ok", "negative_prompt": negative_prompt}
 
 
+@app.post("/api/target_fps")
+async def update_target_fps(data: dict):
+    """Cap the generation rate. 0 = uncapped."""
+    global target_fps
+    target_fps = max(0.0, min(60.0, float(data.get("fps", 0))))
+    return {"status": "ok", "target_fps": target_fps}
+
+
 @app.post("/api/reset")
 async def reset_frame():
-    global current_frame
-    if base_image is not None:
+    global current_frame, current_tensor
+    if base_image is not None and base_tensor is not None:
         current_frame = base_image.copy()
+        current_tensor = base_tensor.clone()
         return {"status": "ok"}
     return {"status": "error", "reason": "no base image"}
 
@@ -298,6 +404,7 @@ async def reset_frame():
 async def status():
     return {
         "fps": fps_value,
+        "target_fps": target_fps,
         "prompt": current_prompt,
         "negative_prompt": negative_prompt,
         "feedback": feedback_strength,

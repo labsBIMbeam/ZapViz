@@ -1,0 +1,139 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: streamdiffusionv2-models
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 100Gi
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: streamdiffusionv2-model-download
+spec:
+  template:
+    spec:
+      restartPolicy: OnFailure
+      containers:
+        - name: downloader
+          image: ghcr.io/your-org/zapviz-streamdiffusionv2:latest
+          imagePullPolicy: IfNotPresent
+          args:
+            - download-models
+          env:
+            - name: MODEL_PROFILE
+              value: core
+            - name: HF_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: huggingface-token
+                  key: token
+                  optional: true
+          volumeMounts:
+            - name: models
+              mountPath: /models
+      volumes:
+        - name: models
+          persistentVolumeClaim:
+            claimName: streamdiffusionv2-models
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: streamdiffusionv2
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: streamdiffusionv2
+  template:
+    metadata:
+      labels:
+        app: streamdiffusionv2
+    spec:
+      tolerations:
+        - key: "nvidia.com/gpu"
+          operator: Exists
+          effect: NoSchedule
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: nvidia.com/gpu.memory
+                    operator: Gt
+                    values:
+                      - "10000"
+      containers:
+        - name: streamdiffusionv2
+          image: ghcr.io/your-org/zapviz-streamdiffusionv2:latest
+          imagePullPolicy: IfNotPresent
+          args:
+            - demo
+          ports:
+            - name: http
+              containerPort: 7860
+          env:
+            - name: MODEL_TYPE
+              value: T2V-1.3B
+            - name: STEP
+              value: "2"
+            - name: USE_TAEHV
+              value: "1"
+            - name: GPU_IDS
+              value: "0"
+            - name: NUM_GPUS
+              value: "1"
+            - name: MAX_QUEUE_SIZE
+              value: "1"
+            - name: TIMEOUT
+              value: "0"
+            - name: STARTUP_TIMEOUT_SECONDS
+              value: "900"
+            - name: TORCHINDUCTOR_COMPILE_THREADS
+              value: "2"
+            - name: OMP_NUM_THREADS
+              value: "4"
+            - name: MKL_NUM_THREADS
+              value: "4"
+            - name: CUDA_MODULE_LOADING
+              value: LAZY
+            - name: PYTORCH_CUDA_ALLOC_CONF
+              value: expandable_segments:True
+          resources:
+            limits:
+              nvidia.com/gpu: "1"
+              memory: 40Gi
+            requests:
+              cpu: "4"
+              memory: 28Gi
+          volumeMounts:
+            - name: models
+              mountPath: /models
+              readOnly: true
+            - name: dshm
+              mountPath: /dev/shm
+      volumes:
+        - name: models
+          persistentVolumeClaim:
+            claimName: streamdiffusionv2-models
+        - name: dshm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 16Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: streamdiffusionv2
+spec:
+  type: ClusterIP
+  selector:
+    app: streamdiffusionv2
+  ports:
+    - name: http
+      port: 7860
+      targetPort: http
